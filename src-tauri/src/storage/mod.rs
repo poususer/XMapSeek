@@ -5,6 +5,7 @@ pub mod files;
 pub mod fts;
 pub mod lex;
 pub mod model_registry;
+pub mod queries;
 pub mod schema;
 pub mod settings;
 pub mod topics;

@@ -48,3 +48,94 @@ pub fn build_duplicate_content_json_zip(first: &[u8], second: &[u8]) -> Vec<u8> 
     }
     bytes
 }
+
+#[derive(Debug, Clone)]
+pub struct FixtureTopic<'a> {
+    pub id: &'a str,
+    pub title: &'a str,
+    pub notes: &'a str,
+    pub labels: Vec<&'a str>,
+    pub children: Vec<FixtureTopic<'a>>,
+}
+
+impl<'a> FixtureTopic<'a> {
+    pub fn simple(id: &'a str, title: &'a str) -> Self {
+        Self {
+            id,
+            title,
+            notes: "",
+            labels: Vec::new(),
+            children: Vec::new(),
+        }
+    }
+
+    pub fn with_children(
+        id: &'a str,
+        title: &'a str,
+        notes: &'a str,
+        labels: Vec<&'a str>,
+        children: Vec<FixtureTopic<'a>>,
+    ) -> Self {
+        Self {
+            id,
+            title,
+            notes,
+            labels,
+            children,
+        }
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        let children: Vec<serde_json::Value> = self.children.iter().map(Self::to_json).collect();
+        let mut obj = serde_json::json!({
+            "id": self.id,
+            "title": self.title,
+        });
+        if !self.notes.is_empty() {
+            obj["notes"] = serde_json::json!({ "plain": { "content": self.notes } });
+        }
+        if !self.labels.is_empty() {
+            obj["labels"] = serde_json::json!(self.labels);
+        }
+        if !children.is_empty() {
+            obj["children"] = serde_json::json!({ "attached": children });
+        }
+        obj
+    }
+}
+
+pub fn build_xmind_json_bytes(sheets: &[(&str, &str, FixtureTopic<'_>)]) -> Vec<u8> {
+    let sheet_vals: Vec<serde_json::Value> = sheets
+        .iter()
+        .map(|(sid, stitle, root)| {
+            serde_json::json!({
+                "id": sid,
+                "title": stitle,
+                "rootTopic": root.to_json()
+            })
+        })
+        .collect();
+    let json = serde_json::to_vec(&sheet_vals).unwrap();
+    build_zip(&[("content.json", &json)])
+}
+
+pub fn write_xmind_file(path: &std::path::Path, sheets: &[(&str, &str, FixtureTopic<'_>)]) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, build_xmind_json_bytes(sheets)).unwrap();
+}
+
+pub fn temp_workspace(prefix: &str) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("{prefix}_{nanos}_{seq}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
