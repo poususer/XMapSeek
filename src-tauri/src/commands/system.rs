@@ -2,16 +2,34 @@ use tauri::State;
 
 use crate::dto::{AppInfo, Settings};
 use crate::error::{AppError, ErrorCode};
-use crate::{app_info_payload, AppState};
+use crate::storage::Storage;
+use crate::{app_info_payload, AppState, HotkeyCoordinator};
+
+pub fn get_app_info_impl() -> AppInfo {
+    app_info_payload()
+}
+
+pub fn get_settings_impl(storage: &Storage) -> Result<Settings, AppError> {
+    storage.get_settings()
+}
+
+pub fn update_settings_impl(
+    storage: &Storage,
+    hotkey: &HotkeyCoordinator,
+    settings: Settings,
+) -> Result<Settings, AppError> {
+    validate_settings(&settings)?;
+    hotkey.update_settings(storage, &settings)
+}
 
 #[tauri::command]
 pub fn get_app_info() -> AppInfo {
-    app_info_payload()
+    get_app_info_impl()
 }
 
 #[tauri::command]
 pub fn get_settings(state: State<'_, AppState>) -> Result<Settings, AppError> {
-    state.storage.get_settings()
+    get_settings_impl(&state.storage)
 }
 
 #[tauri::command]
@@ -19,9 +37,9 @@ pub fn update_settings(
     state: State<'_, AppState>,
     settings: Settings,
 ) -> Result<Settings, AppError> {
-    validate_settings(&settings)?;
-    state.storage.update_settings(&settings)?;
-    Ok(settings)
+    let updated = update_settings_impl(&state.storage, &state.hotkey, settings)?;
+    state.refresh_config_backup();
+    Ok(updated)
 }
 
 pub fn validate_settings(settings: &Settings) -> Result<(), AppError> {
