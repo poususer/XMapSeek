@@ -1,0 +1,14 @@
+# Dependencies & build artifacts
+node_modules/
+dist/
+target/
+src-tauri/target/
+
+# Environment & local secrets
+.env
+.env.local
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.log
