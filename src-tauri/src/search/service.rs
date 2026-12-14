@@ -1,21 +1,50 @@
 use std::collections::HashMap;
-use std::time::Instant;
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 
 use crate::dto::{
-    CoverageMode, DegradedReason, FileGroup, Hit, Id, SearchCoverage, SearchDegraded, SearchMode,
-    SearchRequest, SearchResponse,
+    CoverageMode, DegradedReason, FileGroup, Hit, Id, ModelPackageState, SearchCoverage,
+    SearchDegraded, SearchMode, SearchRequest, SearchResponse, SemanticProvider,
 };
 use crate::error::{AppError, ErrorCode};
+use crate::search::fusion::{fuse_rrf, RRF_CHANNEL_TOP_N};
 use crate::search::lexical::query::{count_eligible_in_scope, LexicalRetriever};
 use crate::search::retriever::{CancelToken, RankedNode, ScopedQuery, SearchCancellation};
+use crate::semantic::manager::SemanticManager;
+use crate::semantic::vector::{
+    count_scoped_vector_coverage, search_vectors_top_k, DEFAULT_VECTOR_TOP_K,
+};
+use crate::semantic::worker::QueryActivityGate;
+use crate::semantic::{Embedder, Purpose};
 use crate::storage::Storage;
 
 pub const MAX_CANDIDATES: usize = 500;
 pub const DEFAULT_LIMIT: u32 = 50;
 pub const MAX_LIMIT: u32 = 200;
 pub const MAX_QUERY_CHARS: usize = 256;
+pub const DEFAULT_SEMANTIC_BUDGET: Duration = Duration::from_millis(800);
+
+#[derive(Clone)]
+pub struct SemanticSearchContext {
+    pub embedder: Option<Arc<dyn Embedder>>,
+    pub unavailable_reason: Option<DegradedReason>,
+    pub query_gate: Option<QueryActivityGate>,
+    pub budget: Duration,
+}
+
+impl Default for SemanticSearchContext {
+    fn default() -> Self {
+        Self {
+            embedder: None,
+            unavailable_reason: Some(DegradedReason::SemanticOff),
+            query_gate: None,
+            budget: DEFAULT_SEMANTIC_BUDGET,
+        }
+    }
+}
 
 /// Unified search entry point (`design.md §1.3 & §3.2`).
 pub fn search(
@@ -23,11 +52,51 @@ pub fn search(
     req: &SearchRequest,
     cancellation: Option<&SearchCancellation>,
 ) -> Result<SearchResponse, AppError> {
+    search_with_semantic(storage, req, cancellation, None)
+}
+
+pub fn search_with_semantic(
+    storage: &Storage,
+    req: &SearchRequest,
+    cancellation: Option<&SearchCancellation>,
+    semantic: Option<&SemanticManager>,
+) -> Result<SearchResponse, AppError> {
     let cancel = match (&req.request_id, cancellation) {
         (Some(_), Some(tracker)) => tracker.next_token(),
         _ => SearchCancellation::noop_token(),
     };
-    search_with_cancel(storage, req, cancel, false)
+    let sem_ctx = semantic.map(context_from_manager);
+    search_with_options(storage, req, cancel, false, sem_ctx.as_ref())
+}
+
+fn context_from_manager(mgr: &SemanticManager) -> SemanticSearchContext {
+    let snap = mgr.runtime_snapshot();
+    let unavailable_reason = match snap.config.provider {
+        SemanticProvider::Off => Some(DegradedReason::SemanticOff),
+        SemanticProvider::Onnx if snap.embedder.is_none() => {
+            let tier = snap.config.onnx_tier.unwrap_or(crate::dto::ModelTier::Fast);
+            let pkg_installed = mgr
+                .manifest()
+                .model_for_tier(tier)
+                .ok()
+                .map(|m| crate::semantic::manifest::inspect_package_status(mgr.models_root(), m))
+                .is_some_and(|p| p.state == ModelPackageState::Installed);
+            if pkg_installed {
+                Some(DegradedReason::ProviderError)
+            } else {
+                Some(DegradedReason::ModelMissing)
+            }
+        }
+        _ if snap.embedder.is_none() => Some(DegradedReason::ProviderError),
+        _ => None,
+    };
+
+    SemanticSearchContext {
+        embedder: snap.embedder,
+        unavailable_reason,
+        query_gate: Some(mgr.query_gate().clone()),
+        budget: DEFAULT_SEMANTIC_BUDGET,
+    }
 }
 
 pub fn search_with_cancel(
@@ -36,15 +105,15 @@ pub fn search_with_cancel(
     cancel: CancelToken,
     force_sequential_fallback: bool,
 ) -> Result<SearchResponse, AppError> {
-    validate_request(req)?;
-    storage.read(|conn| search_on_conn(conn, req, cancel.clone(), force_sequential_fallback))
+    search_with_options(storage, req, cancel, force_sequential_fallback, None)
 }
 
-pub fn search_on_conn(
-    conn: &Connection,
+pub fn search_with_options(
+    storage: &Storage,
     req: &SearchRequest,
     cancel: CancelToken,
     force_sequential_fallback: bool,
+    semantic: Option<&SemanticSearchContext>,
 ) -> Result<SearchResponse, AppError> {
     let started = Instant::now();
     validate_request(req)?;
@@ -56,6 +125,255 @@ pub fn search_on_conn(
         ));
     }
 
+    let _query_guard = semantic
+        .and_then(|s| s.query_gate.as_ref())
+        .map(QueryActivityGate::enter);
+
+    if req.mode == SearchMode::Lexical {
+        return storage.read(|conn| {
+            run_lexical_only(
+                conn,
+                req,
+                cancel.clone(),
+                force_sequential_fallback,
+                None,
+                started,
+            )
+        });
+    }
+
+    let Some(sem_ctx) = semantic else {
+        return storage.read(|conn| {
+            run_lexical_only(
+                conn,
+                req,
+                cancel.clone(),
+                force_sequential_fallback,
+                Some(DegradedReason::SemanticOff),
+                started,
+            )
+        });
+    };
+
+    let Some(embedder) = sem_ctx.embedder.clone() else {
+        let reason = sem_ctx
+            .unavailable_reason
+            .unwrap_or(DegradedReason::SemanticOff);
+        return storage.read(|conn| {
+            run_lexical_only(
+                conn,
+                req,
+                cancel.clone(),
+                force_sequential_fallback,
+                Some(reason),
+                started,
+            )
+        });
+    };
+
+    let model_id = embedder.model().model_id.clone();
+    let query_text = req.query.trim().to_string();
+    let path_filters_owned = req.path_filters.clone();
+    let file_id = req.file_id;
+    let storage_sem = storage.clone();
+    let cancel_sem = cancel.clone();
+
+    let (tx, rx) = mpsc::sync_channel::<Result<Vec<RankedNode>, AppError>>(1);
+    std::thread::spawn(move || {
+        let res = (|| -> Result<Vec<RankedNode>, AppError> {
+            if cancel_sem.is_cancelled() {
+                return Err(AppError::new(
+                    ErrorCode::Cancelled,
+                    "Search request cancelled",
+                ));
+            }
+            let vecs = embedder.embed(Purpose::Query, &[query_text])?;
+            let Some(query_vec) = vecs.into_iter().next() else {
+                return Err(AppError::new(
+                    ErrorCode::ProviderError,
+                    "Embedder returned empty vector list",
+                ));
+            };
+            if cancel_sem.is_cancelled() {
+                return Err(AppError::new(
+                    ErrorCode::Cancelled,
+                    "Search request cancelled",
+                ));
+            }
+            storage_sem.read(|conn| {
+                let scoped = ScopedQuery {
+                    query: "",
+                    path_filters: path_filters_owned.as_deref(),
+                    file_id,
+                    cancel: cancel_sem.clone(),
+                    force_sequential_fallback: false,
+                };
+                search_vectors_top_k(conn, &model_id, &query_vec, &scoped, DEFAULT_VECTOR_TOP_K)
+            })
+        })();
+        let _ = tx.send(res);
+    });
+
+    // Run lexical retrieval on the caller thread in parallel with query embedding + vector scan.
+    let lexical_output = storage.read(|conn| {
+        let scoped = ScopedQuery {
+            query: req.query.trim(),
+            path_filters: req.path_filters.as_deref(),
+            file_id: req.file_id,
+            cancel: cancel.clone(),
+            force_sequential_fallback,
+        };
+        LexicalRetriever::new(conn).retrieve_detailed(&scoped)
+    })?;
+
+    if cancel.is_cancelled() {
+        return Err(AppError::new(
+            ErrorCode::Cancelled,
+            "Search request cancelled",
+        ));
+    }
+
+    let remaining_budget = sem_ctx.budget.saturating_sub(started.elapsed());
+    let sem_outcome = rx.recv_timeout(remaining_budget);
+
+    let (sem_nodes_opt, sem_degraded_reason): (Option<Vec<RankedNode>>, Option<DegradedReason>) =
+        match sem_outcome {
+            Ok(Ok(nodes)) => (Some(nodes), None),
+            Ok(Err(err)) => {
+                if err.code == ErrorCode::Cancelled && cancel.is_cancelled() {
+                    return Err(err);
+                }
+                let reason = match err.code {
+                    ErrorCode::Timeout => DegradedReason::Timeout,
+                    ErrorCode::ModelInvalid => DegradedReason::ModelMissing,
+                    _ => DegradedReason::ProviderError,
+                };
+                (None, Some(reason))
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => (None, Some(DegradedReason::Timeout)),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                (None, Some(DegradedReason::ProviderError))
+            }
+        };
+
+    let (vector_ready, eligible) = storage.read(|conn| {
+        if sem_nodes_opt.is_some() {
+            count_scoped_vector_coverage(
+                conn,
+                Some(&embedder_model_id(sem_ctx)),
+                req.path_filters.as_deref(),
+                req.file_id,
+            )
+        } else {
+            let elig = count_eligible_in_scope(conn, req.path_filters.as_deref(), req.file_id)?;
+            Ok((0, elig))
+        }
+    })?;
+
+    let limit = req.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT) as usize;
+    let offset = req.offset.unwrap_or(0) as usize;
+
+    let (combined_nodes, coverage_mode, final_degraded) = match sem_nodes_opt {
+        Some(sem_nodes) => {
+            let nodes = match req.mode {
+                SearchMode::Hybrid => fuse_rrf(lexical_output.nodes, sem_nodes, RRF_CHANNEL_TOP_N),
+                SearchMode::Semantic => {
+                    if sem_nodes.is_empty() && vector_ready == 0 {
+                        // Vectors still building: degrade gracefully to lexical hits.
+                        lexical_output.nodes
+                    } else {
+                        sem_nodes
+                    }
+                }
+                SearchMode::Lexical => lexical_output.nodes,
+            };
+
+            let degraded = if eligible > 0 && vector_ready == 0 {
+                Some(SearchDegraded {
+                    reason: DegradedReason::Building,
+                })
+            } else if vector_ready < eligible {
+                Some(SearchDegraded {
+                    reason: DegradedReason::PartialCoverage,
+                })
+            } else if lexical_output.degraded_fallback {
+                Some(SearchDegraded {
+                    reason: DegradedReason::Building,
+                })
+            } else {
+                None
+            };
+
+            (nodes, CoverageMode::Hybrid, degraded)
+        }
+        None => {
+            let reason = sem_degraded_reason.unwrap_or(DegradedReason::ProviderError);
+            (
+                lexical_output.nodes,
+                CoverageMode::Lexical,
+                Some(SearchDegraded { reason }),
+            )
+        }
+    };
+
+    Ok(finalize_response(
+        combined_nodes,
+        offset,
+        limit,
+        SearchCoverage {
+            mode: coverage_mode,
+            vector_ready,
+            eligible,
+        },
+        final_degraded,
+        started,
+    ))
+}
+
+fn embedder_model_id(ctx: &SemanticSearchContext) -> String {
+    ctx.embedder
+        .as_ref()
+        .map(|e| e.model().model_id.clone())
+        .unwrap_or_default()
+}
+
+pub fn search_on_conn(
+    conn: &Connection,
+    req: &SearchRequest,
+    cancel: CancelToken,
+    force_sequential_fallback: bool,
+) -> Result<SearchResponse, AppError> {
+    let started = Instant::now();
+    validate_request(req)?;
+    if cancel.is_cancelled() {
+        return Err(AppError::new(
+            ErrorCode::Cancelled,
+            "Search request cancelled",
+        ));
+    }
+    let fallback_degraded = if req.mode == SearchMode::Lexical {
+        None
+    } else {
+        Some(DegradedReason::SemanticOff)
+    };
+    run_lexical_only(
+        conn,
+        req,
+        cancel,
+        force_sequential_fallback,
+        fallback_degraded,
+        started,
+    )
+}
+
+fn run_lexical_only(
+    conn: &Connection,
+    req: &SearchRequest,
+    cancel: CancelToken,
+    force_sequential_fallback: bool,
+    override_degraded: Option<DegradedReason>,
+    started: Instant,
+) -> Result<SearchResponse, AppError> {
     let limit = req.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT) as usize;
     let offset = req.offset.unwrap_or(0) as usize;
 
@@ -69,13 +387,43 @@ pub fn search_on_conn(
 
     let retriever = LexicalRetriever::new(conn);
     let output = retriever.retrieve_detailed(&scoped)?;
+    let eligible = count_eligible_in_scope(conn, req.path_filters.as_deref(), req.file_id)?;
 
-    let total_untruncated = output.nodes.len();
+    let degraded = if output.degraded_fallback {
+        Some(SearchDegraded {
+            reason: DegradedReason::Building,
+        })
+    } else {
+        override_degraded.map(|reason| SearchDegraded { reason })
+    };
+
+    Ok(finalize_response(
+        output.nodes,
+        offset,
+        limit,
+        SearchCoverage {
+            mode: CoverageMode::Lexical,
+            vector_ready: 0,
+            eligible,
+        },
+        degraded,
+        started,
+    ))
+}
+
+fn finalize_response(
+    nodes: Vec<RankedNode>,
+    offset: usize,
+    limit: usize,
+    coverage: SearchCoverage,
+    degraded: Option<SearchDegraded>,
+    started: Instant,
+) -> SearchResponse {
+    let total_untruncated = nodes.len();
     let truncated = total_untruncated > MAX_CANDIDATES;
     let capped_total = total_untruncated.min(MAX_CANDIDATES);
 
-    let paged_hits: Vec<Hit> = output
-        .nodes
+    let paged_hits: Vec<Hit> = nodes
         .into_iter()
         .take(MAX_CANDIDATES)
         .skip(offset)
@@ -84,33 +432,16 @@ pub fn search_on_conn(
         .collect();
 
     let groups = group_hits_by_file(&paged_hits);
-    let eligible = count_eligible_in_scope(conn, req.path_filters.as_deref(), req.file_id)?;
 
-    let degraded = if output.degraded_fallback {
-        Some(SearchDegraded {
-            reason: DegradedReason::Building,
-        })
-    } else if req.mode != SearchMode::Lexical {
-        Some(SearchDegraded {
-            reason: DegradedReason::SemanticOff,
-        })
-    } else {
-        None
-    };
-
-    Ok(SearchResponse {
+    SearchResponse {
         total: capped_total as u64,
         truncated,
         hits: paged_hits,
         groups,
-        coverage: SearchCoverage {
-            mode: CoverageMode::Lexical,
-            vector_ready: 0,
-            eligible,
-        },
+        coverage,
         degraded,
         took_ms: started.elapsed().as_millis() as u64,
-    })
+    }
 }
 
 pub fn validate_request(req: &SearchRequest) -> Result<(), AppError> {
