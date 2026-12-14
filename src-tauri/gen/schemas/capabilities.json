@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Minimal capability for XMapSeek main window","local":true,"windows":["main"],"permissions":["core:default","dialog:allow-open"]}}
