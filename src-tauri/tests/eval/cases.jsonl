@@ -1,0 +1,10 @@
+{"caseId":"c01_zh_char","fixtureId":"core_zh","query":"图","relevantNodeIds":["n_swdt"],"forbiddenNodeIds":["n_excluded"],"category":"zh_single_char"}
+{"caseId":"c02_zh_bigram","fixtureId":"core_zh","query":"文检","relevantNodeIds":["n_lex"],"forbiddenNodeIds":["n_excluded"],"category":"zh_bigram"}
+{"caseId":"c03_en_substr","fixtureId":"core_zh","query":"staP","relevantNodeIds":["n_fastapi"],"forbiddenNodeIds":["n_excluded"],"category":"en_substring"}
+{"caseId":"c04_pinyin_full","fixtureId":"core_zh","query":"zhongwen","relevantNodeIds":["n_lex"],"forbiddenNodeIds":["n_excluded"],"category":"pinyin_full"}
+{"caseId":"c05_pinyin_init","fixtureId":"core_zh","query":"swdt","relevantNodeIds":["n_swdt"],"forbiddenNodeIds":["n_excluded"],"category":"pinyin_initials"}
+{"caseId":"c06_polyphonic","fixtureId":"core_zh","query":"chongqing","relevantNodeIds":["n_cq"],"forbiddenNodeIds":["n_excluded"],"category":"pinyin_polyphonic"}
+{"caseId":"c07_same_name_parents","fixtureId":"core_zh","query":"验收","relevantNodeIds":["n_dup_a","n_dup_b"],"forbiddenNodeIds":["n_excluded"],"category":"same_name_diff_parent"}
+{"caseId":"c08_scope_subdir","fixtureId":"core_zh","query":"预算","scope":{"subdir":"finance"},"relevantNodeIds":["n_budget"],"forbiddenNodeIds":["n_swdt","n_excluded"],"category":"cross_dir_scope"}
+{"caseId":"c09_semantic_synonym_no_overlap","fixtureId":"core_zh","query":"故障排查方法","relevantNodeIds":["n_syn_debug"],"forbiddenNodeIds":["n_excluded"],"category":"semantic_synonym"}
+{"caseId":"c10_semantic_arch_no_overlap","fixtureId":"core_zh","query":"系统结构蓝图","relevantNodeIds":["n_syn_arch"],"forbiddenNodeIds":["n_excluded"],"category":"semantic_synonym"}
