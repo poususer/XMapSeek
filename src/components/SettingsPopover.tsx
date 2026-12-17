@@ -102,6 +102,10 @@ export function SettingsPopover({
   useEffect(() => {
     if (!sem) return;
     setProviderDraft(sem.config.provider);
+  }, [sem?.config.provider]);
+
+  useEffect(() => {
+    if (!sem) return;
     if (sem.config.provider === 'ollama') {
       if (sem.config.baseUrl) setOllamaUrl(sem.config.baseUrl);
       if (sem.config.model) setOllamaModel(sem.config.model);
@@ -110,7 +114,7 @@ export function SettingsPopover({
       if (sem.config.model) setOpenaiModel(sem.config.model);
       setCloudConsent(sem.config.cloudConsent ?? false);
     }
-  }, [sem]);
+  }, [sem?.config.provider, sem?.config.baseUrl, sem?.config.model, sem?.config.cloudConsent]);
 
   useEffect(() => {
     const onDown = (e: MouseEvent) => {
