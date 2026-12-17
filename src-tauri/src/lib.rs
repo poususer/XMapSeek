@@ -44,6 +44,54 @@ pub const DEFAULT_SHUTDOWN_DEADLINE: Duration = Duration::from_secs(3);
 
 static TRACING_INIT: OnceLock<()> = OnceLock::new();
 
+#[derive(Debug, Default)]
+pub struct StartupNoticeBuffer {
+    notices: Mutex<Vec<AppNotificationEvent>>,
+    startup_scan_finished: AtomicBool,
+    frontend_polled: AtomicBool,
+}
+
+impl StartupNoticeBuffer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record(&self, event: &AppNotificationEvent) {
+        // Keep buffering until BOTH initial startup scan finished AND frontend polled status at least once.
+        if self.startup_scan_finished.load(Ordering::SeqCst)
+            && self.frontend_polled.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        if let Ok(mut buf) = self.notices.lock() {
+            let duplicate = buf
+                .iter()
+                .any(|existing| existing.code == event.code && existing.level == event.level);
+            if !duplicate && buf.len() < 16 {
+                buf.push(event.clone());
+            }
+        }
+    }
+
+    pub fn mark_startup_scan_finished(&self) {
+        self.startup_scan_finished.store(true, Ordering::SeqCst);
+    }
+
+    /// Reads buffered startup notices non-destructively so repeated status queries before UI subscription never lose them.
+    pub fn snapshot(&self, paused_reason: Option<&str>) -> Vec<AppNotificationEvent> {
+        self.frontend_polled.store(true, Ordering::SeqCst);
+        self.notices
+            .lock()
+            .map(|g| {
+                g.iter()
+                    .filter(|n| !(paused_reason.is_none() && n.code == "SCANNING_PAUSED"))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
 pub struct AppState {
     pub storage: Storage,
     pub watcher: Arc<LibraryWatcher>,
@@ -56,22 +104,15 @@ pub struct AppState {
     pub db_path: PathBuf,
     pub backup_path: PathBuf,
     pub shutdown_done: Arc<AtomicBool>,
-    pub startup_notices: Arc<Mutex<Vec<AppNotificationEvent>>>,
+    pub startup_notices: Arc<StartupNoticeBuffer>,
 }
 
 impl AppState {
     pub fn indexing_status(&self) -> Result<dto::IndexingStatus, AppError> {
         let mut status = self.watcher.indexing_status()?;
-        let notices: Vec<AppNotificationEvent> = self
+        let notices = self
             .startup_notices
-            .lock()
-            .map(|g| {
-                g.iter()
-                    .filter(|n| !(status.paused_reason.is_none() && n.code == "SCANNING_PAUSED"))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
+            .snapshot(status.paused_reason.as_deref());
         if !notices.is_empty() {
             status.startup_notices = Some(notices);
         }
@@ -1093,32 +1134,20 @@ pub fn open_storage_with_recovery(
 struct TauriEventSink {
     app: tauri::AppHandle,
     semantic_wake: OnceLock<Arc<SemanticManager>>,
-    startup_notices: Arc<Mutex<Vec<AppNotificationEvent>>>,
-    startup_complete: AtomicBool,
+    startup_notices: Arc<StartupNoticeBuffer>,
 }
 
 impl TauriEventSink {
-    fn new(app: tauri::AppHandle, startup_notices: Arc<Mutex<Vec<AppNotificationEvent>>>) -> Self {
+    fn new(app: tauri::AppHandle, startup_notices: Arc<StartupNoticeBuffer>) -> Self {
         Self {
             app,
             semantic_wake: OnceLock::new(),
             startup_notices,
-            startup_complete: AtomicBool::new(false),
         }
-    }
-
-    fn mark_startup_complete(&self) {
-        self.startup_complete.store(true, Ordering::SeqCst);
     }
 
     fn record_startup_notice(&self, event: &AppNotificationEvent) {
-        if !self.startup_complete.load(Ordering::SeqCst) {
-            if let Ok(mut buf) = self.startup_notices.lock() {
-                if buf.len() < 16 {
-                    buf.push(event.clone());
-                }
-            }
-        }
+        self.startup_notices.record(event);
     }
 
     fn bind_semantic(&self, semantic: Arc<SemanticManager>) {
@@ -1313,7 +1342,7 @@ pub fn run() {
         })
         .setup(|app| {
             let (db_path, models_dir, backup_path) = app_data_paths(app)?;
-            let startup_notices = Arc::new(Mutex::new(Vec::new()));
+            let startup_notices = Arc::new(StartupNoticeBuffer::new());
             let tauri_sink = Arc::new(TauriEventSink::new(
                 app.handle().clone(),
                 Arc::clone(&startup_notices),
@@ -1341,9 +1370,13 @@ pub fn run() {
 
             if !recovery.scanning_paused_for_confirmation {
                 let startup_watcher = Arc::clone(&watcher);
+                let notices_bg = Arc::clone(&startup_notices);
                 std::thread::spawn(move || {
                     startup_watcher.start_all_with_reporting();
+                    notices_bg.mark_startup_scan_finished();
                 });
+            } else {
+                startup_notices.mark_startup_scan_finished();
             }
 
             let tray_ok = build_tray_icon(app).is_ok();
@@ -1355,7 +1388,6 @@ pub fn run() {
             let hotkey = Arc::new(HotkeyCoordinator::new(hotkey_backend));
             let settings = storage.get_settings().unwrap_or_default();
             let _ = hotkey.init_startup(&settings.shortcut, Some(event_sink.as_ref()));
-            tauri_sink.mark_startup_complete();
 
             tracing::info!(
                 stage = "startup",

@@ -12,7 +12,7 @@ use xmapseek_lib::dto::{
 };
 use xmapseek_lib::library::exclusion::add_directory_checked;
 use xmapseek_lib::library::scanner::ScannerConfig;
-use xmapseek_lib::library::watcher::{EventSink, LibraryWatcher, WatcherConfig};
+use xmapseek_lib::library::watcher::{DirWatcherBackend, EventSink, LibraryWatcher, WatcherConfig};
 use xmapseek_lib::storage::directories::get_directory;
 use xmapseek_lib::storage::files::get_file_by_key;
 use xmapseek_lib::storage::topics::list_topics_by_file;
@@ -202,6 +202,145 @@ fn watcher_offline_and_failed_rescan_always_emit_idle_and_notification() {
             .unwrap()
             .state,
         DirectoryState::Offline
+    );
+
+    watcher.shutdown();
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn watcher_partial_file_failure_preserves_last_error_and_emits_notification() {
+    let ws = temp_workspace("xms_lib_watch_partial_fail");
+    let root = ws.join("maps");
+    std::fs::create_dir_all(&root).unwrap();
+    write_xmind_file(
+        &root.join("ok.xmind"),
+        &[("s1", "Main", FixtureTopic::simple("r1", "Ok"))],
+    );
+    let corrupt_path = root.join("broken.xmind");
+    std::fs::write(&corrupt_path, b"not-a-valid-xmind-zip").unwrap();
+
+    let storage = Storage::open(&ws.join("partial_fail.db")).unwrap();
+    let dir = storage
+        .write(|conn| Ok(add_directory_checked(conn, root.to_str().unwrap(), None)?.0))
+        .unwrap();
+
+    let sink = Arc::new(RecordingSink::default());
+    let watcher = Arc::new(
+        LibraryWatcher::start(
+            storage.clone(),
+            WatcherConfig {
+                debounce_ms: 80,
+                max_dirty_paths: 16,
+                scanner: ScannerConfig {
+                    sharing_retry_delays_ms: [10, 20, 30],
+                },
+            },
+            sink.clone(),
+        )
+        .unwrap(),
+    );
+
+    watcher.watch_and_scan_directory(dir.id).unwrap();
+
+    let status = watcher.indexing_status().unwrap();
+    assert_eq!(status.state, IndexingState::Idle);
+    assert_eq!(status.failed_files, 1);
+    assert_eq!(status.last_error.as_deref(), Some("UNSUPPORTED_FORMAT"));
+    assert!(
+        sink.notifications
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|n| n.code == "UNSUPPORTED_FORMAT"),
+        "expected UNSUPPORTED_FORMAT notification, got {:?}",
+        sink.notifications.lock().unwrap()
+    );
+
+    // Fix the corrupt file and retry rescan -> error clears cleanly.
+    std::thread::sleep(Duration::from_millis(25));
+    write_xmind_file(
+        &corrupt_path,
+        &[("s1", "Main", FixtureTopic::simple("r2", "Fixed"))],
+    );
+    rescan_directory_impl(&storage, Some(&watcher), dir.id).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let st = watcher.indexing_status().unwrap();
+        if st.failed_files == 0 && st.last_error.is_none() && st.state == IndexingState::Idle {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "retry rescan did not clear file failure: {st:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    watcher.shutdown();
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+struct FailingWatchBackend;
+
+impl DirWatcherBackend for FailingWatchBackend {
+    fn watch(
+        &mut self,
+        _path: &std::path::Path,
+        _mode: notify::RecursiveMode,
+    ) -> notify::Result<()> {
+        Err(notify::Error::generic(
+            "simulated watch registration failure",
+        ))
+    }
+
+    fn unwatch(&mut self, _path: &std::path::Path) -> notify::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn watcher_watch_registration_failure_preserves_error_and_emits_notification() {
+    let ws = temp_workspace("xms_lib_watch_reg_fail");
+    let root = ws.join("maps");
+    std::fs::create_dir_all(&root).unwrap();
+    write_xmind_file(
+        &root.join("ok.xmind"),
+        &[("s1", "Main", FixtureTopic::simple("r1", "Ok"))],
+    );
+
+    let storage = Storage::open(&ws.join("watch_reg_fail.db")).unwrap();
+    let dir = storage
+        .write(|conn| Ok(add_directory_checked(conn, root.to_str().unwrap(), None)?.0))
+        .unwrap();
+
+    let sink = Arc::new(RecordingSink::default());
+    let watcher = LibraryWatcher::start_with_backend(
+        storage,
+        WatcherConfig {
+            debounce_ms: 80,
+            max_dirty_paths: 16,
+            scanner: ScannerConfig {
+                sharing_retry_delays_ms: [10, 20, 30],
+            },
+        },
+        sink.clone(),
+        Box::new(FailingWatchBackend),
+    )
+    .unwrap();
+
+    watcher.watch_and_scan_directory(dir.id).unwrap();
+
+    let status = watcher.indexing_status().unwrap();
+    assert_eq!(status.state, IndexingState::Idle);
+    assert_eq!(status.last_error.as_deref(), Some("IO_ERROR"));
+    assert!(
+        sink.notifications
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|n| n.code == "IO_ERROR"),
+        "expected IO_ERROR notification on watch registration failure"
     );
 
     watcher.shutdown();

@@ -396,6 +396,13 @@ export function createMockIpc(): IpcClient {
           total,
           currentFile: null,
         });
+        if (enabledDirs.some((d) => d.state === 'offline')) {
+          emitMockEvent('app-notification', {
+            level: 'warn',
+            code: 'OFFLINE',
+            message: 'Managed directory is offline or unreachable',
+          });
+        }
         return;
       }
       const target = directories.find((d) => d.id === dirId);

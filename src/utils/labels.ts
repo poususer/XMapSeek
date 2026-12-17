@@ -124,7 +124,11 @@ export function scanErrorText(code: string | null | undefined): string {
   if (!code) return '目录扫描出现异常，请重试';
   if (code === 'OFFLINE') return '目录当前不可访问，请检查路径或磁盘连接';
   if (code === 'DISK_FULL') return '磁盘空间不足，扫描已暂停';
-  if (code === 'IO_ERROR') return '部分子目录读取失败，已保留原有索引防止误删';
+  if (code === 'IO_ERROR') return '部分目录读取或监听注册失败，已保留原有索引';
+  if (code === 'FILE_IN_USE') return '部分导图文件正被占用，请稍后重试';
+  if (code === 'PARSE_FAILED' || code === 'UNSUPPORTED_FORMAT' || code === 'ARCHIVE_LIMIT') {
+    return '部分导图解析失败或受限，可修复文件后重试';
+  }
   if (code in ERROR_TEXT) return ERROR_TEXT[code as ErrorCode];
   return '目录扫描出现异常，请重试';
 }

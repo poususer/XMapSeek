@@ -20,7 +20,7 @@ use crate::semantic::download::{
 use crate::semantic::manifest::{inspect_package_status, installed_model_dir, ModelManifest};
 use crate::semantic::ollama::{OllamaConfig, OllamaEmbedder};
 use crate::semantic::onnx::OnnxEmbedder;
-use crate::semantic::openai::{OpenAiConfig, OpenAiEmbedder};
+use crate::semantic::openai::{OpenAiCancelSignal, OpenAiConfig, OpenAiEmbedder};
 use crate::semantic::worker::{QueryActivityGate, SemanticEventSink, SemanticWorker, WorkerConfig};
 use crate::semantic::{
     compute_model_id, short_config_digest, Embedder, DEFAULT_EMBED_SCHEMA_VERSION,
@@ -160,6 +160,7 @@ pub struct SemanticManager {
     download_cancel: Arc<AtomicBool>,
     download_cancel_notify: Arc<Notify>,
     download_active: Arc<AtomicBool>,
+    active_openai_cancel: Mutex<Option<OpenAiCancelSignal>>,
     state: RwLock<SemanticRuntimeSnapshot>,
 }
 
@@ -222,6 +223,7 @@ impl SemanticManager {
             download_cancel: Arc::new(AtomicBool::new(false)),
             download_cancel_notify: Arc::new(Notify::new()),
             download_active: Arc::new(AtomicBool::new(false)),
+            active_openai_cancel: Mutex::new(None),
             state: RwLock::new(SemanticRuntimeSnapshot {
                 config: initial_config.clone(),
                 model_id: None,
@@ -361,6 +363,38 @@ impl SemanticManager {
         })
     }
 
+    fn cancel_inflight_openai(&self) {
+        if let Ok(mut guard) = self.active_openai_cancel.lock() {
+            if let Some(sig) = guard.take() {
+                sig.cancel();
+            }
+        }
+    }
+
+    fn issue_openai_cancel_signal(&self) -> OpenAiCancelSignal {
+        let next = OpenAiCancelSignal::new();
+        if let Ok(mut guard) = self.active_openai_cancel.lock() {
+            if let Some(prev) = guard.replace(next.clone()) {
+                prev.cancel();
+            }
+        }
+        next
+    }
+
+    fn current_or_issue_openai_cancel_signal(&self) -> OpenAiCancelSignal {
+        if let Ok(mut guard) = self.active_openai_cancel.lock() {
+            if let Some(existing) = guard.as_ref() {
+                if !existing.is_cancelled() {
+                    return existing.clone();
+                }
+            }
+            let fresh = OpenAiCancelSignal::new();
+            *guard = Some(fresh.clone());
+            return fresh;
+        }
+        OpenAiCancelSignal::new()
+    }
+
     pub fn configure(&self, config: SemanticConfig) -> Result<SemanticStatus, AppError> {
         self.apply_config_internal(config, true)?;
         self.get_status()
@@ -369,6 +403,7 @@ impl SemanticManager {
     fn apply_config_internal(&self, config: SemanticConfig, strict: bool) -> Result<(), AppError> {
         match config.provider {
             SemanticProvider::Off => {
+                self.cancel_inflight_openai();
                 self.storage.write(|conn| {
                     set_active_model(conn, None)?;
                     persist_config_tx(conn, &config)
@@ -383,6 +418,7 @@ impl SemanticManager {
                 Ok(())
             }
             SemanticProvider::Onnx => {
+                self.cancel_inflight_openai();
                 let tier = config.onnx_tier.unwrap_or(ModelTier::Fast);
                 let normalized_cfg = SemanticConfig {
                     provider: SemanticProvider::Onnx,
@@ -444,6 +480,7 @@ impl SemanticManager {
                 Ok(())
             }
             SemanticProvider::Ollama => {
+                self.cancel_inflight_openai();
                 let model_name = config.model.as_deref().unwrap_or("").trim();
                 let ollama_cfg = OllamaConfig::new(
                     config.base_url.as_deref(),
@@ -505,6 +542,7 @@ impl SemanticManager {
                 let consent = config.cloud_consent.unwrap_or(false);
                 if !consent {
                     let prev = self.runtime_snapshot().config;
+                    self.cancel_inflight_openai();
                     self.worker.set_embedder(None);
                     // Allow revoking consent on an already-selected OpenAI configuration without strict rejection.
                     if prev.provider == SemanticProvider::Openai {
@@ -577,9 +615,11 @@ impl SemanticManager {
                 let mut cfg_with_dim = openai_cfg.clone();
                 cfg_with_dim.expected_dim = existing_dim;
 
-                let embedder = Arc::new(OpenAiEmbedder::new(
+                let cancel_signal = self.issue_openai_cancel_signal();
+                let embedder = Arc::new(OpenAiEmbedder::with_cancel_signal(
                     cfg_with_dim,
                     Arc::clone(&self.keystore),
+                    cancel_signal,
                 )?);
                 let spec = embedder.model().clone();
 
@@ -644,6 +684,7 @@ impl SemanticManager {
         let cfg = self.runtime_snapshot().config;
         if cfg.provider == SemanticProvider::Openai {
             // Immediately stop outgoing OpenAI work when key is cleared.
+            self.cancel_inflight_openai();
             if let Ok(mut g) = self.state.write() {
                 g.embedder = None;
                 g.last_error = Some("API key cleared".to_string());
@@ -754,13 +795,23 @@ impl SemanticManager {
             }
             SemanticProvider::Openai => {
                 let consent = snap.config.cloud_consent.unwrap_or(false);
+                if !consent {
+                    return Ok(SemanticConnectionTestResult {
+                        ok: false,
+                        dim: None,
+                        latency_ms: Some(0),
+                        error: Some("Cloud consent is required".to_string()),
+                    });
+                }
                 let model = snap.config.model.as_deref().unwrap_or("");
-                let client = OpenAiEmbedder::from_raw(
+                let cancel_signal = self.current_or_issue_openai_cancel_signal();
+                let client = OpenAiEmbedder::from_raw_with_cancel(
                     snap.config.base_url.as_deref(),
                     model,
                     consent,
                     None,
                     Arc::clone(&self.keystore),
+                    cancel_signal,
                 )?;
                 let res = client.test_connection();
                 if res.ok {
@@ -791,6 +842,7 @@ impl SemanticManager {
     }
 
     pub fn shutdown(&self) {
+        self.cancel_inflight_openai();
         self.download_cancel.store(true, Ordering::SeqCst);
         self.download_cancel_notify.notify_waiters();
         self.worker.shutdown();

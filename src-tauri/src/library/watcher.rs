@@ -13,10 +13,10 @@ use crate::dto::{
     AppNotificationEvent, DirectoryState, FilesChangedEvent, Id, IndexingProgressEvent,
     IndexingState, IndexingStatus, NotificationLevel,
 };
-use crate::error::AppError;
+use crate::error::{AppError, ErrorCode};
 use crate::library::exclusion::normalize_canonical_path;
 use crate::library::scanner::{
-    index_file_path, is_xmind_file, scan_directory, ScannerConfig, SingleFileOutcome,
+    index_file_path_detailed, is_xmind_file, scan_directory, ScannerConfig, SingleFileOutcome,
 };
 use crate::storage::directories::{get_directory, list_directories, set_directory_state};
 use crate::storage::settings::get_scanning_paused_reason;
@@ -92,14 +92,30 @@ struct DebounceState {
     rescan_count: u64,
 }
 
+pub trait DirWatcherBackend: Send {
+    fn watch(&mut self, path: &Path, recursive_mode: RecursiveMode) -> notify::Result<()>;
+    fn unwatch(&mut self, path: &Path) -> notify::Result<()>;
+}
+
+impl DirWatcherBackend for RecommendedWatcher {
+    fn watch(&mut self, path: &Path, recursive_mode: RecursiveMode) -> notify::Result<()> {
+        Watcher::watch(self, path, recursive_mode)
+    }
+
+    fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
+        Watcher::unwatch(self, path)
+    }
+}
+
 pub struct LibraryWatcher {
     storage: Storage,
     config: WatcherConfig,
     sink: Arc<dyn EventSink>,
-    watcher: Arc<Mutex<RecommendedWatcher>>,
+    watcher: Arc<Mutex<Box<dyn DirWatcherBackend>>>,
     state: Arc<Mutex<DebounceState>>,
     progress: Arc<Mutex<ProgressSnapshot>>,
     last_error: Arc<Mutex<Option<String>>>,
+    watch_errors: Arc<Mutex<HashMap<Id, String>>>,
     tx: Sender<WorkerCommand>,
     stop_flag: Arc<AtomicBool>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -121,9 +137,32 @@ impl LibraryWatcher {
             AppError::internal(format!("Failed to initialize filesystem watcher: {err}"))
         })?;
 
+        Self::start_with_parts(storage, config, sink, Box::new(watcher), tx, rx)
+    }
+
+    /// Starts a watcher using an explicit `DirWatcherBackend` (used by tests to inject watch errors).
+    pub fn start_with_backend(
+        storage: Storage,
+        config: WatcherConfig,
+        sink: Arc<dyn EventSink>,
+        backend: Box<dyn DirWatcherBackend>,
+    ) -> Result<Self, AppError> {
+        let (tx, rx) = mpsc::channel::<WorkerCommand>();
+        Self::start_with_parts(storage, config, sink, backend, tx, rx)
+    }
+
+    fn start_with_parts(
+        storage: Storage,
+        config: WatcherConfig,
+        sink: Arc<dyn EventSink>,
+        backend: Box<dyn DirWatcherBackend>,
+        tx: Sender<WorkerCommand>,
+        rx: Receiver<WorkerCommand>,
+    ) -> Result<Self, AppError> {
         let state = Arc::new(Mutex::new(DebounceState::default()));
         let progress = Arc::new(Mutex::new(ProgressSnapshot::default()));
         let last_error = Arc::new(Mutex::new(None));
+        let watch_errors = Arc::new(Mutex::new(HashMap::new()));
         let stop_flag = Arc::new(AtomicBool::new(false));
 
         let handle = Self::spawn_worker(
@@ -133,6 +172,7 @@ impl LibraryWatcher {
             Arc::clone(&state),
             Arc::clone(&progress),
             Arc::clone(&last_error),
+            Arc::clone(&watch_errors),
             Arc::clone(&stop_flag),
             rx,
         );
@@ -141,10 +181,11 @@ impl LibraryWatcher {
             storage,
             config,
             sink,
-            watcher: Arc::new(Mutex::new(watcher)),
+            watcher: Arc::new(Mutex::new(backend)),
             state,
             progress,
             last_error,
+            watch_errors,
             tx,
             stop_flag,
             worker: Mutex::new(Some(handle)),
@@ -159,6 +200,7 @@ impl LibraryWatcher {
         state: Arc<Mutex<DebounceState>>,
         progress: Arc<Mutex<ProgressSnapshot>>,
         last_error: Arc<Mutex<Option<String>>>,
+        watch_errors: Arc<Mutex<HashMap<Id, String>>>,
         stop_flag: Arc<AtomicBool>,
         rx: Receiver<WorkerCommand>,
     ) -> JoinHandle<()> {
@@ -175,6 +217,7 @@ impl LibraryWatcher {
                             &sink,
                             &progress,
                             &last_error,
+                            &watch_errors,
                             dir_id,
                         );
                     }
@@ -199,6 +242,7 @@ impl LibraryWatcher {
                                 &sink,
                                 &progress,
                                 &last_error,
+                                &watch_errors,
                                 dir_id,
                             );
                         }
@@ -218,8 +262,15 @@ impl LibraryWatcher {
                     if stop_flag.load(Ordering::SeqCst) {
                         break;
                     }
-                    let _ =
-                        Self::run_rescan(&storage, &config, &sink, &progress, &last_error, dir_id);
+                    let _ = Self::run_rescan(
+                        &storage,
+                        &config,
+                        &sink,
+                        &progress,
+                        &last_error,
+                        &watch_errors,
+                        dir_id,
+                    );
                 }
 
                 for (dir_id, root, paths) in ready_files {
@@ -373,8 +424,31 @@ impl LibraryWatcher {
         sink: &Arc<dyn EventSink>,
         progress: &Arc<Mutex<ProgressSnapshot>>,
         last_error: &Arc<Mutex<Option<String>>>,
+        watch_errors: &Arc<Mutex<HashMap<Id, String>>>,
         dir_id: Id,
     ) -> Result<(), AppError> {
+        if storage.read(get_scanning_paused_reason)?.is_some() {
+            let idle = IndexingProgressEvent {
+                state: IndexingState::Idle,
+                current: 0,
+                total: 0,
+                current_file: None,
+            };
+            if let Ok(mut p) = progress.lock() {
+                *p = ProgressSnapshot {
+                    state: idle.state,
+                    current: idle.current,
+                    total: idle.total,
+                    current_file: None,
+                };
+            }
+            sink.emit_indexing_progress(idle);
+            return Err(AppError::new(
+                ErrorCode::Busy,
+                "Scanning is paused after database recovery until confirmed",
+            ));
+        }
+
         let cb = |ev: IndexingProgressEvent| {
             if let Ok(mut p) = progress.lock() {
                 *p = ProgressSnapshot {
@@ -398,16 +472,40 @@ impl LibraryWatcher {
                         message: "Managed directory is offline or unreachable".to_string(),
                     });
                 } else if !report.walk_complete || report.walk_errors > 0 {
+                    let code = report
+                        .last_error
+                        .clone()
+                        .unwrap_or_else(|| "IO_ERROR".to_string());
                     if let Ok(mut e) = last_error.lock() {
-                        *e = Some("IO_ERROR".to_string());
+                        *e = Some(code.clone());
                     }
                     sink.emit_app_notification(AppNotificationEvent {
                         level: NotificationLevel::Warn,
-                        code: "IO_ERROR".to_string(),
+                        code,
                         message: "Some subdirectories could not be read during scan".to_string(),
                     });
-                } else if let Ok(mut e) = last_error.lock() {
-                    *e = None;
+                } else if report.failed > 0 {
+                    let code = report
+                        .last_error
+                        .clone()
+                        .unwrap_or_else(|| "PARSE_FAILED".to_string());
+                    if let Ok(mut e) = last_error.lock() {
+                        *e = Some(code.clone());
+                    }
+                    sink.emit_app_notification(AppNotificationEvent {
+                        level: NotificationLevel::Warn,
+                        code,
+                        message: format!("{} file(s) failed to index during scan", report.failed),
+                    });
+                } else {
+                    let pending_watch_err = watch_errors.lock().ok().and_then(|we| {
+                        we.get(&dir_id)
+                            .cloned()
+                            .or_else(|| we.values().next().cloned())
+                    });
+                    if let Ok(mut e) = last_error.lock() {
+                        *e = pending_watch_err;
+                    }
                 }
 
                 if report.added > 0 || report.removed > 0 || report.modified > 0 {
@@ -501,11 +599,22 @@ impl LibraryWatcher {
         let mut modified = 0u64;
 
         for path in paths {
-            match index_file_path(storage, dir_id, root, path, &config.scanner) {
-                Ok(SingleFileOutcome::Added) => added += 1,
-                Ok(SingleFileOutcome::Modified) => modified += 1,
-                Ok(SingleFileOutcome::Removed) => removed += 1,
-                Ok(SingleFileOutcome::Unchanged) | Ok(SingleFileOutcome::Failed) => {}
+            match index_file_path_detailed(storage, dir_id, root, path, &config.scanner) {
+                Ok((SingleFileOutcome::Added, _)) => added += 1,
+                Ok((SingleFileOutcome::Modified, _)) => modified += 1,
+                Ok((SingleFileOutcome::Removed, _)) => removed += 1,
+                Ok((SingleFileOutcome::Unchanged, _)) => {}
+                Ok((SingleFileOutcome::Failed, reason)) => {
+                    let code = reason.unwrap_or_else(|| "PARSE_FAILED".to_string());
+                    if let Ok(mut e) = last_error.lock() {
+                        *e = Some(code.clone());
+                    }
+                    sink.emit_app_notification(AppNotificationEvent {
+                        level: NotificationLevel::Warn,
+                        code,
+                        message: "A file failed to index during incremental update".to_string(),
+                    });
+                }
                 Err(err) => {
                     tracing::warn!(
                         stage = "watcher_dirty_path",
@@ -570,6 +679,14 @@ impl LibraryWatcher {
 
     /// Registers a `notify` watch FIRST, then performs an initial incremental scan (`design.md §4.2`).
     pub fn watch_and_scan_directory(&self, dir_id: Id) -> Result<(), AppError> {
+        if self.storage.read(get_scanning_paused_reason)?.is_some() {
+            self.emit_idle_terminal();
+            return Err(AppError::new(
+                ErrorCode::Busy,
+                "Scanning is paused after database recovery until confirmed",
+            ));
+        }
+
         let dir = self
             .storage
             .read(|conn| get_directory(conn, dir_id))?
@@ -581,11 +698,37 @@ impl LibraryWatcher {
         let root = PathBuf::from(&dir.path);
 
         if root.exists() {
-            if let Ok(mut w) = self.watcher.lock() {
-                if w.watch(&root, RecursiveMode::Recursive).is_ok() {
+            let watch_res = match self.watcher.lock() {
+                Ok(mut w) => w.watch(&root, RecursiveMode::Recursive),
+                Err(_) => Err(notify::Error::generic("Filesystem watcher lock poisoned")),
+            };
+            match watch_res {
+                Ok(()) => {
                     if let Ok(mut guard) = self.state.lock() {
                         guard.watched_roots.insert(dir_id, root);
                     }
+                    if let Ok(mut we) = self.watch_errors.lock() {
+                        we.remove(&dir_id);
+                    }
+                }
+                Err(watch_err) => {
+                    tracing::warn!(
+                        stage = "watch_register",
+                        dir_id = dir_id,
+                        "failed to register filesystem watcher: {}",
+                        watch_err
+                    );
+                    if let Ok(mut we) = self.watch_errors.lock() {
+                        we.insert(dir_id, "IO_ERROR".to_string());
+                    }
+                    if let Ok(mut e) = self.last_error.lock() {
+                        *e = Some("IO_ERROR".to_string());
+                    }
+                    self.sink.emit_app_notification(AppNotificationEvent {
+                        level: NotificationLevel::Warn,
+                        code: "IO_ERROR".to_string(),
+                        message: "Failed to register filesystem watcher for directory".to_string(),
+                    });
                 }
             }
         }
@@ -596,6 +739,7 @@ impl LibraryWatcher {
             &self.sink,
             &self.progress,
             &self.last_error,
+            &self.watch_errors,
             dir_id,
         )
     }
@@ -676,6 +820,9 @@ impl LibraryWatcher {
         } else {
             None
         };
+        if let Ok(mut we) = self.watch_errors.lock() {
+            we.remove(&dir_id);
+        }
         if let Some(root) = removed_root {
             if let Ok(mut w) = self.watcher.lock() {
                 let _ = w.unwatch(&root);
@@ -684,6 +831,12 @@ impl LibraryWatcher {
     }
 
     pub fn trigger_rescan_async(&self, dir_id: Id) -> Result<(), AppError> {
+        if self.storage.read(get_scanning_paused_reason)?.is_some() {
+            return Err(AppError::new(
+                ErrorCode::Busy,
+                "Scanning is paused after database recovery until confirmed",
+            ));
+        }
         let exists = self
             .storage
             .read(|conn| get_directory(conn, dir_id))?

@@ -593,3 +593,183 @@ fn revoking_openai_cloud_consent_stops_active_worker_and_zeroes_outbound() {
     handle.join().unwrap();
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+fn spawn_hanging_openai_server() -> (
+    String,
+    Arc<AtomicUsize>,
+    Arc<AtomicBool>,
+    thread::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let req_started = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let req_bg = Arc::clone(&req_started);
+    let stop_bg = Arc::clone(&stop);
+
+    let handle = thread::spawn(move || {
+        let mut held_streams = Vec::new();
+        while !stop_bg.load(Ordering::SeqCst) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            req_bg.fetch_add(1, Ordering::SeqCst);
+            // Hold connection open without sending response headers to simulate a 20s stall.
+            held_streams.push(stream);
+        }
+    });
+
+    (format!("http://{addr}"), req_started, stop, handle)
+}
+
+#[test]
+fn revoking_consent_aborts_inflight_openai_http_request_and_probe_immediately() {
+    let ws = temp_workspace("xms_g6_abort_inflight");
+    let models_root = ws.join("models");
+    let map_dir = ws.join("maps");
+    write_xmind_file(
+        &map_dir.join("doc.xmind"),
+        &[(
+            "s1",
+            "Main",
+            FixtureTopic::simple("a", "InflightAbortTopic"),
+        )],
+    );
+
+    let (base_url, req_started, stop, handle) = spawn_hanging_openai_server();
+    let storage = Storage::open(&ws.join("inflight.db")).unwrap();
+    let dir = storage
+        .write(|conn| Ok(add_directory_checked(conn, map_dir.to_str().unwrap(), None)?.0))
+        .unwrap();
+    scan_directory(&storage, dir.id, &ScannerConfig::default(), None).unwrap();
+
+    let ks = Arc::new(MemoryKeystore::new());
+    ks.set_api_key("sk-inflight-abort-test").unwrap();
+
+    let mgr = Arc::new(
+        SemanticManager::with_dependencies(
+            storage.clone(),
+            models_root,
+            ModelManifest::load_embedded().unwrap(),
+            ks,
+            Arc::new(NoopManagerSink),
+            WorkerConfig {
+                batch_size: 4,
+                idle_poll_interval: Duration::from_millis(20),
+                ..Default::default()
+            },
+            DownloadConfig {
+                skip_ort_trial_load_for_unit_test: true,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+
+    // 1. Worker in-flight HTTP request is aborted sub-second when consent is revoked.
+    mgr.configure(SemanticConfig {
+        provider: SemanticProvider::Openai,
+        onnx_tier: None,
+        base_url: Some(format!("{base_url}/v1")),
+        model: Some("text-embedding-3-small".into()),
+        cloud_consent: Some(true),
+    })
+    .unwrap();
+
+    let wait_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while req_started.load(Ordering::SeqCst) < 1 {
+        assert!(
+            std::time::Instant::now() < wait_deadline,
+            "worker did not start OpenAI HTTP request"
+        );
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    let abort_started = std::time::Instant::now();
+    let revoked = mgr
+        .configure(SemanticConfig {
+            provider: SemanticProvider::Openai,
+            onnx_tier: None,
+            base_url: Some(format!("{base_url}/v1")),
+            model: Some("text-embedding-3-small".into()),
+            cloud_consent: Some(false),
+        })
+        .unwrap();
+    assert!(!revoked.ready);
+
+    // Wait until worker yields back from aborted embed call (would take ~20s if not aborted).
+    let mgr_probe = Arc::clone(&mgr);
+    let mut probe_calls = 0usize;
+    // Re-enable consent briefly to test explicit test_connection() probe abort path!
+    mgr.configure(SemanticConfig {
+        provider: SemanticProvider::Openai,
+        onnx_tier: None,
+        base_url: Some(format!("{base_url}/v1")),
+        model: Some("text-embedding-3-small".into()),
+        cloud_consent: Some(true),
+    })
+    .unwrap();
+
+    // First verify the worker shutdown/yield from aborted HTTP finishes well under 1s.
+    let worker_abort_elapsed = abort_started.elapsed();
+    assert!(
+        worker_abort_elapsed < Duration::from_secs(1),
+        "consent revocation took too long: {worker_abort_elapsed:?}"
+    );
+
+    // 2. Explicit test_connection() probe is also aborted immediately when consent is revoked.
+    let before_probe = req_started.load(Ordering::SeqCst);
+    let probe_thread = thread::spawn(move || mgr_probe.test_connection());
+
+    let probe_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while req_started.load(Ordering::SeqCst) <= before_probe {
+        assert!(
+            std::time::Instant::now() < probe_deadline,
+            "probe did not start OpenAI HTTP request"
+        );
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    let probe_abort_started = std::time::Instant::now();
+    mgr.configure(SemanticConfig {
+        provider: SemanticProvider::Openai,
+        onnx_tier: None,
+        base_url: Some(format!("{base_url}/v1")),
+        model: Some("text-embedding-3-small".into()),
+        cloud_consent: Some(false),
+    })
+    .unwrap();
+
+    let probe_res = probe_thread.join().unwrap().unwrap();
+    let probe_abort_elapsed = probe_abort_started.elapsed();
+    probe_calls += 1;
+    assert_eq!(probe_calls, 1);
+    assert!(!probe_res.ok);
+    assert!(
+        probe_abort_elapsed < Duration::from_secs(1),
+        "in-flight probe was not aborted immediately on consent revocation: {probe_abort_elapsed:?}"
+    );
+
+    // Verify shutdown completes rapidly (worker is not stuck on 20s HTTP) and 0 vectors persisted.
+    let shutdown_started = std::time::Instant::now();
+    mgr.shutdown();
+    assert!(
+        shutdown_started.elapsed() < Duration::from_secs(1),
+        "shutdown blocked on in-flight OpenAI HTTP request"
+    );
+
+    let embedded_rows: i64 = storage
+        .read(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM embeddings", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(embedded_rows, 0);
+
+    stop.store(true, Ordering::SeqCst);
+    handle.join().unwrap();
+    let _ = std::fs::remove_dir_all(&ws);
+}

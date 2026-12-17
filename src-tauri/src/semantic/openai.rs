@@ -1,9 +1,11 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -120,15 +122,57 @@ pub struct OpenAiEmbedItem {
     pub embedding: Vec<f32>,
 }
 
+#[derive(Clone, Default)]
+pub struct OpenAiCancelSignal {
+    cancelled: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl OpenAiCancelSignal {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    async fn wait_cancelled(&self) {
+        loop {
+            if self.is_cancelled() {
+                return;
+            }
+            tokio::select! {
+                _ = self.notify.notified() => {},
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {},
+            }
+        }
+    }
+}
+
 pub struct OpenAiEmbedder {
     config: OpenAiConfig,
     spec: ModelSpec,
     keystore: Arc<dyn Keystore>,
-    client: reqwest::blocking::Client,
+    client: reqwest::Client,
+    cancel_signal: OpenAiCancelSignal,
 }
 
 impl OpenAiEmbedder {
     pub fn new(config: OpenAiConfig, keystore: Arc<dyn Keystore>) -> Result<Self, AppError> {
+        Self::with_cancel_signal(config, keystore, OpenAiCancelSignal::new())
+    }
+
+    pub fn with_cancel_signal(
+        config: OpenAiConfig,
+        keystore: Arc<dyn Keystore>,
+        cancel_signal: OpenAiCancelSignal,
+    ) -> Result<Self, AppError> {
         if !config.cloud_consent {
             return Err(AppError::new(
                 ErrorCode::ConsentRequired,
@@ -156,7 +200,7 @@ impl OpenAiEmbedder {
             }
         });
 
-        let client = reqwest::blocking::Client::builder()
+        let client = reqwest::Client::builder()
             .connect_timeout(OPENAI_CONNECT_TIMEOUT)
             .timeout(OPENAI_REQUEST_TIMEOUT)
             .redirect(redirect_policy)
@@ -179,6 +223,7 @@ impl OpenAiEmbedder {
             spec,
             keystore,
             client,
+            cancel_signal,
         })
     }
 
@@ -189,6 +234,24 @@ impl OpenAiEmbedder {
         expected_dim: Option<usize>,
         keystore: Arc<dyn Keystore>,
     ) -> Result<Self, AppError> {
+        Self::from_raw_with_cancel(
+            base_url,
+            model,
+            cloud_consent,
+            expected_dim,
+            keystore,
+            OpenAiCancelSignal::new(),
+        )
+    }
+
+    pub fn from_raw_with_cancel(
+        base_url: Option<&str>,
+        model: &str,
+        cloud_consent: bool,
+        expected_dim: Option<usize>,
+        keystore: Arc<dyn Keystore>,
+        cancel_signal: OpenAiCancelSignal,
+    ) -> Result<Self, AppError> {
         let cfg = OpenAiConfig::new(
             base_url,
             model,
@@ -196,7 +259,7 @@ impl OpenAiEmbedder {
             expected_dim,
             DEFAULT_EMBED_SCHEMA_VERSION,
         )?;
-        Self::new(cfg, keystore)
+        Self::with_cancel_signal(cfg, keystore, cancel_signal)
     }
 
     pub fn test_connection(&self) -> SemanticConnectionTestResult {
@@ -224,6 +287,12 @@ impl OpenAiEmbedder {
                 "Cloud consent is required",
             ));
         }
+        if self.cancel_signal.is_cancelled() {
+            return Err(AppError::new(
+                ErrorCode::Cancelled,
+                "OpenAI embedding request cancelled",
+            ));
+        }
 
         let secret = self.keystore.get_api_key()?.ok_or_else(|| {
             AppError::new(
@@ -240,28 +309,58 @@ impl OpenAiEmbedder {
         headers.insert(AUTHORIZATION, auth_header);
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| AppError::internal(format!("Failed to build OpenAI HTTP runtime: {e}")))?;
+
+        rt.block_on(self.send_embed_async(texts, headers))
+    }
+
+    async fn send_embed_async(
+        &self,
+        texts: &[String],
+        headers: HeaderMap,
+    ) -> Result<Vec<Vec<f32>>, AppError> {
+        if self.cancel_signal.is_cancelled() {
+            return Err(AppError::new(
+                ErrorCode::Cancelled,
+                "OpenAI embedding request cancelled",
+            ));
+        }
+
         let body = OpenAiEmbedRequest {
             model: &self.config.model,
             input: texts,
             encoding_format: "float",
         };
 
-        let resp = self
-            .client
-            .post(&self.config.base_url)
-            .headers(headers)
-            .json(&body)
-            .send()
-            .map_err(|err| {
-                if err.is_timeout() {
-                    AppError::new(ErrorCode::Timeout, "OpenAI embedding request timed out")
-                } else {
-                    AppError::new(
-                        ErrorCode::ProviderError,
-                        "OpenAI-compatible embedding request failed",
-                    )
-                }
-            })?;
+        let resp = tokio::select! {
+            biased;
+            _ = self.cancel_signal.wait_cancelled() => {
+                return Err(AppError::new(
+                    ErrorCode::Cancelled,
+                    "OpenAI embedding request cancelled",
+                ));
+            }
+            res = self
+                .client
+                .post(&self.config.base_url)
+                .headers(headers)
+                .json(&body)
+                .send() => {
+                res.map_err(|err| {
+                    if err.is_timeout() {
+                        AppError::new(ErrorCode::Timeout, "OpenAI embedding request timed out")
+                    } else {
+                        AppError::new(
+                            ErrorCode::ProviderError,
+                            "OpenAI-compatible embedding request failed",
+                        )
+                    }
+                })?
+            }
+        };
 
         let status = resp.status();
         if !status.is_success() {
@@ -274,7 +373,36 @@ impl OpenAiEmbedder {
             return Err(AppError::new(ErrorCode::ProviderError, msg));
         }
 
-        let parsed: OpenAiEmbedResponse = resp.json().map_err(|_| {
+        let raw_bytes = tokio::select! {
+            biased;
+            _ = self.cancel_signal.wait_cancelled() => {
+                return Err(AppError::new(
+                    ErrorCode::Cancelled,
+                    "OpenAI embedding request cancelled",
+                ));
+            }
+            res = resp.bytes() => {
+                res.map_err(|err| {
+                    if err.is_timeout() {
+                        AppError::new(ErrorCode::Timeout, "OpenAI embedding response timed out")
+                    } else {
+                        AppError::new(
+                            ErrorCode::ProviderError,
+                            "Failed to read OpenAI embeddings response",
+                        )
+                    }
+                })?
+            }
+        };
+
+        if self.cancel_signal.is_cancelled() {
+            return Err(AppError::new(
+                ErrorCode::Cancelled,
+                "OpenAI embedding request cancelled",
+            ));
+        }
+
+        let parsed: OpenAiEmbedResponse = serde_json::from_slice(&raw_bytes).map_err(|_| {
             AppError::new(
                 ErrorCode::ProviderError,
                 "Invalid JSON response from OpenAI embeddings endpoint",

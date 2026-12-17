@@ -346,6 +346,9 @@ impl SemanticWorker {
         let texts: Vec<String> = pending.iter().map(|p| p.embed_text.clone()).collect();
         let vectors = match embedder.embed(Purpose::Document, &texts) {
             Ok(v) => v,
+            Err(err) if err.code == ErrorCode::Cancelled => {
+                return BatchStepResult::Preempted;
+            }
             Err(err) => {
                 Self::record_error(config, sink, snapshot, &err);
                 return BatchStepResult::Paused;

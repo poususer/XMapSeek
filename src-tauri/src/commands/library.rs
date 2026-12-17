@@ -5,13 +5,24 @@ use tauri::State;
 use crate::dto::{
     Capsule, Directory, Exclusion, ExclusionKind, FilesChangedEvent, Id, IndexingStatus,
 };
-use crate::error::AppError;
+use crate::error::{AppError, ErrorCode};
 use crate::library::exclusion;
 use crate::library::watcher::{EventSink, LibraryWatcher};
 use crate::storage::directories;
 use crate::storage::exclusions as dao_exclusions;
+use crate::storage::settings::{get_scanning_paused_reason, set_scanning_paused_reason};
 use crate::storage::Storage;
 use crate::AppState;
+
+fn ensure_scanning_not_paused(storage: &Storage) -> Result<(), AppError> {
+    if storage.read(get_scanning_paused_reason)?.is_some() {
+        return Err(AppError::new(
+            ErrorCode::Busy,
+            "Scanning is paused after database recovery; confirm recovery resume first",
+        ));
+    }
+    Ok(())
+}
 
 pub fn list_directories_impl(storage: &Storage) -> Result<Vec<Directory>, AppError> {
     storage.read(directories::list_directories)
@@ -23,6 +34,7 @@ pub fn add_directory_impl(
     path: String,
     alias: Option<String>,
 ) -> Result<Directory, AppError> {
+    ensure_scanning_not_paused(storage)?;
     let (dir, newly_created) =
         storage.write(|conn| exclusion::add_directory_checked(conn, &path, alias.as_deref()))?;
     if newly_created {
@@ -59,6 +71,9 @@ pub fn toggle_directory_impl(
     dir_id: Id,
     enabled: bool,
 ) -> Result<(), AppError> {
+    if enabled {
+        ensure_scanning_not_paused(storage)?;
+    }
     let found = storage.write(|conn| directories::set_directory_enabled(conn, dir_id, enabled))?;
     if !found {
         return Err(AppError::not_found("Directory not found"));
@@ -84,7 +99,7 @@ pub fn rescan_directory_impl(
     dir_id: Id,
 ) -> Result<(), AppError> {
     if dir_id == 0 {
-        storage.write(|conn| crate::storage::settings::set_scanning_paused_reason(conn, None))?;
+        storage.write(|conn| set_scanning_paused_reason(conn, None))?;
         if let Some(w) = watcher {
             let w_bg = Arc::clone(w);
             std::thread::spawn(move || {
@@ -94,13 +109,13 @@ pub fn rescan_directory_impl(
         return Ok(());
     }
 
+    ensure_scanning_not_paused(storage)?;
     let exists = storage
         .read(|conn| directories::get_directory(conn, dir_id))?
         .is_some();
     if !exists {
         return Err(AppError::not_found("Directory not found"));
     }
-    storage.write(|conn| crate::storage::settings::set_scanning_paused_reason(conn, None))?;
     if let Some(w) = watcher {
         if w.is_watching(dir_id) {
             w.trigger_rescan_async(dir_id)?;
@@ -203,7 +218,11 @@ pub fn toggle_directory(
 
 #[tauri::command]
 pub fn rescan_directory(state: State<'_, AppState>, dir_id: Id) -> Result<(), AppError> {
-    rescan_directory_impl(&state.storage, Some(&state.watcher), dir_id)
+    rescan_directory_impl(&state.storage, Some(&state.watcher), dir_id)?;
+    if dir_id == 0 {
+        state.refresh_config_backup();
+    }
+    Ok(())
 }
 
 #[tauri::command]

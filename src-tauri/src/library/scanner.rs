@@ -393,17 +393,25 @@ where
             }
         }
 
-        match index_file_path(storage, dir_id, root, path, config) {
-            Ok(SingleFileOutcome::Added) => report.added += 1,
-            Ok(SingleFileOutcome::Modified) => report.modified += 1,
-            Ok(SingleFileOutcome::Unchanged) => report.skipped += 1,
-            Ok(SingleFileOutcome::Failed) => report.failed += 1,
-            Ok(SingleFileOutcome::Removed) => {}
+        match index_file_path_detailed(storage, dir_id, root, path, config) {
+            Ok((SingleFileOutcome::Added, _)) => report.added += 1,
+            Ok((SingleFileOutcome::Modified, _)) => report.modified += 1,
+            Ok((SingleFileOutcome::Unchanged, _)) => report.skipped += 1,
+            Ok((SingleFileOutcome::Failed, reason)) => {
+                report.failed += 1;
+                if report.last_error.is_none() {
+                    report.last_error = Some(reason.unwrap_or_else(|| "PARSE_FAILED".to_string()));
+                }
+            }
+            Ok((SingleFileOutcome::Removed, _)) => {}
             Err(err) if err.code == ErrorCode::DiskFull => {
                 return Err(err);
             }
-            Err(_) => {
+            Err(err) => {
                 report.failed += 1;
+                if report.last_error.is_none() {
+                    report.last_error = Some(err.code.as_str().to_string());
+                }
             }
         }
     }
@@ -446,10 +454,22 @@ pub fn index_file_path(
     full_path: &Path,
     config: &ScannerConfig,
 ) -> Result<SingleFileOutcome, AppError> {
+    let (outcome, _) = index_file_path_detailed(storage, dir_id, root, full_path, config)?;
+    Ok(outcome)
+}
+
+/// Same as `index_file_path`, additionally returning the sanitized reason code on `Failed`.
+pub fn index_file_path_detailed(
+    storage: &Storage,
+    dir_id: Id,
+    root: &Path,
+    full_path: &Path,
+    config: &ScannerConfig,
+) -> Result<(SingleFileOutcome, Option<String>), AppError> {
     let Some((rel_path, rel_key, subdir, file_name, file_stem)) =
         compute_rel_parts(root, full_path)
     else {
-        return Ok(SingleFileOutcome::Unchanged);
+        return Ok((SingleFileOutcome::Unchanged, None));
     };
 
     let sym_meta = match fs::symlink_metadata(full_path) {
@@ -458,15 +478,15 @@ pub fn index_file_path(
             let existing = storage.read(|conn| get_file_by_key(conn, dir_id, &rel_key))?;
             if let Some(rec) = existing {
                 storage.write(|conn| delete_file(conn, rec.id))?;
-                return Ok(SingleFileOutcome::Removed);
+                return Ok((SingleFileOutcome::Removed, None));
             }
-            return Ok(SingleFileOutcome::Unchanged);
+            return Ok((SingleFileOutcome::Unchanged, None));
         }
         Err(err) => return Err(AppError::from(err)),
     };
 
     if sym_meta.file_type().is_symlink() || is_reparse_point(&sym_meta) || !sym_meta.is_file() {
-        return Ok(SingleFileOutcome::Unchanged);
+        return Ok((SingleFileOutcome::Unchanged, None));
     }
 
     let (file_size, mtime_ms) = read_size_and_mtime_ms(&sym_meta);
@@ -478,7 +498,7 @@ pub fn index_file_path(
             && rec.status == "ok"
             && rec.parser_version == CURRENT_PARSER_VERSION
         {
-            return Ok(SingleFileOutcome::Unchanged);
+            return Ok((SingleFileOutcome::Unchanged, None));
         }
     }
 
@@ -487,9 +507,9 @@ pub fn index_file_path(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             if let Some(rec) = existing {
                 storage.write(|conn| delete_file(conn, rec.id))?;
-                return Ok(SingleFileOutcome::Removed);
+                return Ok((SingleFileOutcome::Removed, None));
             }
-            return Ok(SingleFileOutcome::Unchanged);
+            return Ok((SingleFileOutcome::Unchanged, None));
         }
         Err(err) => {
             let err_code = if is_sharing_violation(&err) {
@@ -510,7 +530,7 @@ pub fn index_file_path(
                 mtime_ms,
                 err_code,
             )?;
-            return Ok(SingleFileOutcome::Failed);
+            return Ok((SingleFileOutcome::Failed, Some(err_code.to_string())));
         }
     };
 
@@ -527,7 +547,7 @@ pub fn index_file_path(
                 )?;
                 Ok(())
             })?;
-            return Ok(SingleFileOutcome::Unchanged);
+            return Ok((SingleFileOutcome::Unchanged, None));
         }
     }
 
@@ -549,7 +569,10 @@ pub fn index_file_path(
                 mtime_ms,
                 err.code.as_str(),
             )?;
-            return Ok(SingleFileOutcome::Failed);
+            return Ok((
+                SingleFileOutcome::Failed,
+                Some(err.code.as_str().to_string()),
+            ));
         }
     };
 
@@ -569,7 +592,10 @@ pub fn index_file_path(
                 mtime_ms,
                 err.code.as_str(),
             )?;
-            return Ok(SingleFileOutcome::Failed);
+            return Ok((
+                SingleFileOutcome::Failed,
+                Some(err.code.as_str().to_string()),
+            ));
         }
     };
 
@@ -589,11 +615,14 @@ pub fn index_file_path(
     };
 
     let outcome = apply_file_diff(storage, &meta_input, &flattened)?;
-    Ok(if outcome.is_new_file {
-        SingleFileOutcome::Added
-    } else {
-        SingleFileOutcome::Modified
-    })
+    Ok((
+        if outcome.is_new_file {
+            SingleFileOutcome::Added
+        } else {
+            SingleFileOutcome::Modified
+        },
+        None,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]

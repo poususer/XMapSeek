@@ -32,6 +32,7 @@ export function Home({
 }: HomeProps) {
   const active = directories.filter((d) => d.enabled);
   const offlineCount = active.filter((d) => d.state === 'offline').length;
+  const hasFailedFiles = (indexing?.failedFiles ?? 0) > 0;
   const files = active.reduce((sum, d) => sum + d.fileCount, 0);
   const noDirs = loaded && active.length === 0 && !initError;
 
@@ -116,12 +117,18 @@ export function Home({
         </div>
       )}
 
-      {!indexing?.pausedReason && (offlineCount > 0 || indexing?.lastError) && (
+      {!indexing?.pausedReason && (offlineCount > 0 || Boolean(indexing?.lastError) || hasFailedFiles) && (
         <div className="home__warn" role="status">
           <Icon name="alert" size={13} />
-          <span>{scanErrorText(offlineCount > 0 ? 'OFFLINE' : indexing?.lastError)}</span>
+          <span>
+            {scanErrorText(
+              offlineCount > 0
+                ? 'OFFLINE'
+                : (indexing?.lastError ?? (hasFailedFiles ? 'PARSE_FAILED' : undefined)),
+            )}
+          </span>
           {onRetryScan && (
-            <button type="button" className="linkbtn" onClick={onRetryScan}>
+            <button type="button" className="btn btn--sm" onClick={onRetryScan}>
               重试扫描
             </button>
           )}

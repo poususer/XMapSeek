@@ -121,11 +121,15 @@ export function useWorkspace(notify: (tone: ToastTone, text: string) => void) {
   useEffect(() => {
     let alive = true;
     const offs: UnlistenFn[] = [];
+    const pendingBinds: Promise<void>[] = [];
     const bind = (p: Promise<UnlistenFn>) => {
-      void p.then((off) => {
-        if (alive) offs.push(off);
-        else off();
-      });
+      const done = p
+        .then((off) => {
+          if (alive) offs.push(off);
+          else off();
+        })
+        .catch(() => undefined);
+      pendingBinds.push(done);
     };
 
     bind(
@@ -196,13 +200,24 @@ export function useWorkspace(notify: (tone: ToastTone, text: string) => void) {
           e.code === 'IO_ERROR' ||
           e.code === 'DISK_FULL' ||
           e.code === 'SCANNING_PAUSED' ||
-          e.code === 'DB_RECOVERED'
+          e.code === 'DB_RECOVERED' ||
+          e.code === 'PARSE_FAILED' ||
+          e.code === 'UNSUPPORTED_FORMAT' ||
+          e.code === 'ARCHIVE_LIMIT' ||
+          e.code === 'FILE_IN_USE'
         ) {
           void refreshDirs().catch(() => undefined);
           void refreshStatus().catch(() => undefined);
         }
       }),
     );
+
+    // 监听就绪后再拉一次状态，确保订阅前发生的启动期通知与错误无遗漏
+    void Promise.all(pendingBinds).then(() => {
+      if (alive) {
+        void refreshStatus().catch(() => undefined);
+      }
+    });
 
     return () => {
       alive = false;

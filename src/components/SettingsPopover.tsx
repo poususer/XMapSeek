@@ -133,7 +133,7 @@ export function SettingsPopover({
   }, [onClose]);
 
   const submitDir = async () => {
-    if (!path.trim() || adding) return;
+    if (Boolean(ws.indexing?.pausedReason) || !path.trim() || adding) return;
     setAdding(true);
     const ok = await ws.addDirectory(path, alias);
     setAdding(false);
@@ -247,6 +247,7 @@ export function SettingsPopover({
         : `${PROVIDER_LABEL[sem.config.provider]} · 准备中`;
 
   const tauriMode = inTauri();
+  const scanPaused = Boolean(ws.indexing?.pausedReason);
 
   return (
     <div ref={ref} className="pop" role="dialog" aria-label="设置与管理">
@@ -271,16 +272,20 @@ export function SettingsPopover({
                 <button
                   type="button"
                   className="linkbtn"
+                  disabled={scanPaused}
+                  title={scanPaused ? '请先在下方点击「确认恢复扫描」' : undefined}
                   onClick={() => void ws.pickAndAddDirectory()}
                 >
                   选择文件夹…
                 </button>
               )}
             </div>
-            {ws.indexing?.pausedReason && (
+            {scanPaused && (
               <div className="sem-warn sem-warn--action" role="status">
                 <Icon name="alert" size={13} />
-                <span>数据库异常恢复后屏蔽规则待确认，已暂停自动扫描</span>
+                <span>
+                  数据库异常恢复后屏蔽规则待确认，已暂停单目录扫描操作；请核对目录与屏蔽项后点击「确认恢复扫描」
+                </span>
                 <button
                   type="button"
                   className="btn btn--sm btn--primary"
@@ -326,7 +331,11 @@ export function SettingsPopover({
                     </div>
                   ) : (
                     <div className="dir__ops">
-                      <IconButton label="重新扫描" onClick={() => void ws.rescanDirectory(d.id)}>
+                      <IconButton
+                        label={scanPaused ? '请先确认恢复扫描' : '重新扫描'}
+                        disabled={scanPaused}
+                        onClick={() => void ws.rescanDirectory(d.id)}
+                      >
                         <Icon name="refresh" size={15} />
                       </IconButton>
                       <IconButton label="移除目录" danger onClick={() => setConfirmId(d.id)}>
@@ -335,6 +344,7 @@ export function SettingsPopover({
                       <Switch
                         label={`${d.enabled ? '停用' : '启用'}目录`}
                         checked={d.enabled}
+                        disabled={scanPaused && !d.enabled}
                         onChange={(v) => void ws.toggleDirectory(d.id, v)}
                       />
                     </div>
@@ -353,8 +363,9 @@ export function SettingsPopover({
                 className="field"
                 value={path}
                 onChange={(e) => setPath(e.target.value)}
-                placeholder="粘贴文件夹路径"
+                placeholder={scanPaused ? '请先确认恢复扫描后再添加目录' : '粘贴文件夹路径'}
                 spellCheck={false}
+                disabled={scanPaused}
                 aria-label="目录路径"
               />
               <input
@@ -363,9 +374,14 @@ export function SettingsPopover({
                 onChange={(e) => setAlias(e.target.value)}
                 placeholder="别名（可选）"
                 spellCheck={false}
+                disabled={scanPaused}
                 aria-label="目录别名"
               />
-              <button type="submit" className="btn btn--sm" disabled={!path.trim() || adding}>
+              <button
+                type="submit"
+                className="btn btn--sm"
+                disabled={scanPaused || !path.trim() || adding}
+              >
                 <Icon name="plus" size={14} />
                 添加
               </button>

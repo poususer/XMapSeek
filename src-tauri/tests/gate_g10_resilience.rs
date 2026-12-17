@@ -5,14 +5,16 @@ use std::time::Duration;
 
 use fixtures::{temp_workspace, write_xmind_file, FixtureTopic};
 use rusqlite::Connection;
-use xmapseek_lib::commands::library::{add_exclusion_impl, rescan_directory_impl};
+use xmapseek_lib::commands::library::{
+    add_directory_impl, add_exclusion_impl, rescan_directory_impl, toggle_directory_impl,
+};
 use xmapseek_lib::commands::search::search_with_semantic_impl;
 use xmapseek_lib::commands::semantic::configure_semantic_impl;
 use xmapseek_lib::commands::tree::get_local_tree_impl;
 use xmapseek_lib::desktop::keystore::MemoryKeystore;
 use xmapseek_lib::dto::{
     AppNotificationEvent, ExclusionKind, FilesChangedEvent, IndexingProgressEvent, IndexingState,
-    SearchMode, SearchRequest, SemanticConfig, SemanticProvider, Settings,
+    NotificationLevel, SearchMode, SearchRequest, SemanticConfig, SemanticProvider, Settings,
 };
 use xmapseek_lib::error::{AppError, ErrorCode};
 use xmapseek_lib::library::exclusion::add_directory_checked;
@@ -32,8 +34,9 @@ use xmapseek_lib::storage::embeddings::count_vector_coverage;
 use xmapseek_lib::storage::exclusions::list_exclusions;
 use xmapseek_lib::storage::files::list_files_by_dir;
 use xmapseek_lib::storage::schema::{configure_connection, migrate, user_version};
+use xmapseek_lib::storage::settings::get_scanning_paused_reason;
 use xmapseek_lib::storage::Storage;
-use xmapseek_lib::{backup_user_config, open_storage_with_recovery};
+use xmapseek_lib::{backup_user_config, open_storage_with_recovery, StartupNoticeBuffer};
 
 #[derive(Default)]
 struct CaptureSink {
@@ -382,5 +385,151 @@ fn gate_g10_db_recovery_paused_scan_persists_exposes_status_and_resumes_on_confi
     let after_confirm = open_storage_with_recovery(&db_path, &bad_backup, None).unwrap();
     assert!(!after_confirm.scanning_paused_for_confirmation);
 
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn gate_g10_paused_gate_blocks_single_dir_ops_and_startup_notices_survive_polls() {
+    let ws = temp_workspace("xms_g10_paused_gate");
+    let maps = ws.join("maps");
+    let extra = ws.join("extra");
+    write_xmind_file(
+        &maps.join("sample.xmind"),
+        &[("s1", "Main", FixtureTopic::simple("t1", "PausedGateTopic"))],
+    );
+    write_xmind_file(
+        &extra.join("extra.xmind"),
+        &[("s1", "Main", FixtureTopic::simple("t2", "ExtraTopic"))],
+    );
+
+    let db_path = ws.join("paused_gate.db");
+    let bad_backup = ws.join("bad_backup.json");
+    std::fs::write(&db_path, b"CORRUPT_DB_BYTES").unwrap();
+    std::fs::write(&bad_backup, b"{invalid-json").unwrap();
+
+    let sink = Arc::new(CaptureSink::default());
+    let recovered = open_storage_with_recovery(&db_path, &bad_backup, Some(sink.as_ref())).unwrap();
+    assert!(recovered.scanning_paused_for_confirmation);
+
+    // Feed startup notifications (DB pause + hotkey conflict) into StartupNoticeBuffer.
+    let buffer = StartupNoticeBuffer::new();
+    for ev in sink.notifications.lock().unwrap().iter() {
+        buffer.record(ev);
+    }
+    buffer.record(&AppNotificationEvent {
+        level: NotificationLevel::Warn,
+        code: "HOTKEY_CONFLICT".to_string(),
+        message: "Global shortcut conflict".to_string(),
+    });
+    buffer.mark_startup_scan_finished();
+
+    // Repeated polls MUST NOT drop or clear startup notices before user confirmation.
+    let poll1 = buffer.snapshot(Some("dbRecoveryExclusionsUnverified"));
+    let poll2 = buffer.snapshot(Some("dbRecoveryExclusionsUnverified"));
+    let poll3 = buffer.snapshot(Some("dbRecoveryExclusionsUnverified"));
+    assert_eq!(poll1.len(), 2);
+    assert_eq!(poll1, poll2);
+    assert_eq!(poll2, poll3);
+    assert!(poll1.iter().any(|n| n.code == "SCANNING_PAUSED"));
+    assert!(poll1.iter().any(|n| n.code == "HOTKEY_CONFLICT"));
+
+    // Seed a directory row directly in DB (as recovery from partial backup does).
+    let dir = recovered
+        .storage
+        .write(|conn| Ok(add_directory_checked(conn, maps.to_str().unwrap(), None)?.0))
+        .unwrap();
+    let watcher = Arc::new(
+        LibraryWatcher::start(
+            recovered.storage.clone(),
+            WatcherConfig {
+                debounce_ms: 80,
+                max_dirty_paths: 16,
+                scanner: ScannerConfig {
+                    sharing_retry_delays_ms: [10, 20, 30],
+                },
+            },
+            sink,
+        )
+        .unwrap(),
+    );
+
+    // While paused, add_directory / toggle_directory(true) / rescan_directory(dir_id) MUST fail with Busy and NOT clear pause.
+    assert_eq!(
+        add_directory_impl(
+            &recovered.storage,
+            Some(&watcher),
+            extra.to_str().unwrap().to_string(),
+            None
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::Busy
+    );
+    assert_eq!(
+        toggle_directory_impl(&recovered.storage, Some(&watcher), dir.id, true)
+            .unwrap_err()
+            .code,
+        ErrorCode::Busy
+    );
+    assert_eq!(
+        rescan_directory_impl(&recovered.storage, Some(&watcher), dir.id)
+            .unwrap_err()
+            .code,
+        ErrorCode::Busy
+    );
+
+    // Pause flag remains set and no files were indexed.
+    assert!(recovered
+        .storage
+        .read(get_scanning_paused_reason)
+        .unwrap()
+        .is_some());
+    assert!(recovered
+        .storage
+        .read(|conn| list_files_by_dir(conn, dir.id))
+        .unwrap()
+        .is_empty());
+
+    // Disabling a directory while paused IS permitted for safety, then global confirm clears pause.
+    toggle_directory_impl(&recovered.storage, Some(&watcher), dir.id, false).unwrap();
+    assert!(recovered
+        .storage
+        .read(get_scanning_paused_reason)
+        .unwrap()
+        .is_some());
+
+    // Global confirmation clears pause flag, filters SCANNING_PAUSED out of startup notices, and allows normal ops.
+    rescan_directory_impl(&recovered.storage, Some(&watcher), 0).unwrap();
+    assert!(recovered
+        .storage
+        .read(get_scanning_paused_reason)
+        .unwrap()
+        .is_none());
+    let after_confirm_notices = buffer.snapshot(None);
+    assert!(!after_confirm_notices
+        .iter()
+        .any(|n| n.code == "SCANNING_PAUSED"));
+    assert!(after_confirm_notices
+        .iter()
+        .any(|n| n.code == "HOTKEY_CONFLICT"));
+
+    toggle_directory_impl(&recovered.storage, Some(&watcher), dir.id, true).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let files = recovered
+            .storage
+            .read(|conn| list_files_by_dir(conn, dir.id))
+            .unwrap();
+        if files.len() == 1 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "directory was not scanned after global confirm resume"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    watcher.shutdown();
     let _ = std::fs::remove_dir_all(&ws);
 }
