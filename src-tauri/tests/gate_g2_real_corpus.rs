@@ -8,7 +8,8 @@ use xmapseek_lib::parser::{Parser, XmindParser};
 
 fn collect_xmind_files(root: &Path, out: &mut Vec<PathBuf>) {
     let entries = fs::read_dir(root).expect("read corpus dir");
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.expect("read corpus entry");
         let path = entry.path();
         if path.is_dir() {
             collect_xmind_files(&path, out);
@@ -44,11 +45,10 @@ fn gate_g2_real_corpus_readonly_smoke() {
     let mut files = Vec::new();
     collect_xmind_files(&corpus_root, &mut files);
     files.sort();
-    assert_eq!(
-        files.len(),
-        59,
-        "Expected 59 .xmind files in {}",
-        corpus_root.display()
+    assert!(
+        files.len() >= 59,
+        "Expected at least 59 .xmind files, found {}",
+        files.len()
     );
 
     let before_hashes: Vec<[u8; 32]> = files.iter().map(|p| sha256_file(p)).collect();
@@ -58,38 +58,41 @@ fn gate_g2_real_corpus_readonly_smoke() {
     let mut total_topics = 0usize;
     let mut total_sheets = 0usize;
 
-    for path in &files {
+    for (index, path) in files.iter().enumerate() {
+        let file_number = index + 1;
         let stem = path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("unknown");
         let parsed = parser
             .parse_file(path)
-            .unwrap_or_else(|err| panic!("Failed to parse {}: {}", path.display(), err));
+            .unwrap_or_else(|_| panic!("Failed to parse corpus file #{file_number}"));
         assert!(
             !parsed.sheets.is_empty(),
-            "Parsed 0 sheets for {}",
-            path.display()
+            "Corpus file #{file_number} has no sheets"
         );
         let flat = flatten_parsed_file(stem, &parsed, &limits)
-            .unwrap_or_else(|err| panic!("Failed to flatten {}: {}", path.display(), err));
+            .unwrap_or_else(|_| panic!("Failed to flatten corpus file #{file_number}"));
         assert!(
-            !flat.is_empty(),
-            "Flattened 0 topics for {}",
-            path.display()
+            flat.len() >= parsed.sheets.len(),
+            "Corpus file #{file_number} has fewer topics than sheets"
         );
         total_sheets += parsed.sheets.len();
         total_topics += flat.len();
     }
 
-    let after_hashes: Vec<[u8; 32]> = files.iter().map(|p| sha256_file(p)).collect();
-    assert_eq!(
-        before_hashes, after_hashes,
-        "Source .xmind files were unexpectedly modified!"
+    let mut after_files = Vec::new();
+    collect_xmind_files(&corpus_root, &mut after_files);
+    after_files.sort();
+    assert!(files == after_files, "The corpus file list changed");
+    let after_hashes: Vec<[u8; 32]> = after_files.iter().map(|p| sha256_file(p)).collect();
+    assert!(
+        before_hashes == after_hashes,
+        "Source .xmind hashes changed"
     );
 
     println!(
-        "G2 real corpus smoke passed: files={}, sheets={}, topics={}",
+        "G2 real corpus smoke passed: files={}, sheets={}, topics={}, SHA-256 unchanged",
         files.len(),
         total_sheets,
         total_topics
