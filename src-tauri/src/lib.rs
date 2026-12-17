@@ -37,6 +37,7 @@ use crate::semantic::manager::{ManagerEventSink, SemanticManager};
 use crate::semantic::worker::SemanticEventSink;
 use crate::storage::directories::list_directories;
 use crate::storage::exclusions::list_exclusions;
+use crate::storage::settings::{get_scanning_paused_reason, set_scanning_paused_reason};
 use crate::storage::Storage;
 
 pub const DEFAULT_SHUTDOWN_DEADLINE: Duration = Duration::from_secs(3);
@@ -55,9 +56,28 @@ pub struct AppState {
     pub db_path: PathBuf,
     pub backup_path: PathBuf,
     pub shutdown_done: Arc<AtomicBool>,
+    pub startup_notices: Arc<Mutex<Vec<AppNotificationEvent>>>,
 }
 
 impl AppState {
+    pub fn indexing_status(&self) -> Result<dto::IndexingStatus, AppError> {
+        let mut status = self.watcher.indexing_status()?;
+        let notices: Vec<AppNotificationEvent> = self
+            .startup_notices
+            .lock()
+            .map(|g| {
+                g.iter()
+                    .filter(|n| !(status.paused_reason.is_none() && n.code == "SCANNING_PAUSED"))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !notices.is_empty() {
+            status.startup_notices = Some(notices);
+        }
+        Ok(status)
+    }
+
     pub fn refresh_config_backup(&self) {
         let _ = backup_user_config(&self.storage, &self.backup_path);
     }
@@ -956,11 +976,25 @@ pub fn open_storage_with_recovery(
         match Storage::open(db_path) {
             Ok(storage) => match check_db_integrity(&storage) {
                 Ok(()) => {
+                    let persisted_paused = storage
+                        .read(get_scanning_paused_reason)
+                        .ok()
+                        .flatten()
+                        .is_some();
+                    if persisted_paused {
+                        if let Some(s) = sink {
+                            s.emit_app_notification(AppNotificationEvent {
+                                level: NotificationLevel::Warn,
+                                code: "SCANNING_PAUSED".to_string(),
+                                message: "Scanning remains paused after database recovery until exclusions are confirmed".to_string(),
+                            });
+                        }
+                    }
                     return Ok(RecoveryOpenResult {
                         storage,
                         recovered_from_corruption: false,
                         quarantine_path: None,
-                        scanning_paused_for_confirmation: false,
+                        scanning_paused_for_confirmation: persisted_paused,
                     });
                 }
                 Err(_) => {
@@ -1019,13 +1053,19 @@ pub fn open_storage_with_recovery(
         }
     }
 
+    if scanning_paused {
+        storage.write(|conn| {
+            set_scanning_paused_reason(conn, Some("dbRecoveryExclusionsUnverified"))
+        })?;
+    }
+
     if let Some(s) = sink {
         s.emit_app_notification(AppNotificationEvent {
             level: NotificationLevel::Warn,
             code: if scanning_paused {
-                "PARSE_FAILED".to_string()
+                "SCANNING_PAUSED".to_string()
             } else {
-                "INTERNAL".to_string()
+                "DB_RECOVERED".to_string()
             },
             message: if scanning_paused {
                 "Database rebuilt but exclusions backup could not be verified; scanning paused until confirmed".to_string()
@@ -1053,13 +1093,31 @@ pub fn open_storage_with_recovery(
 struct TauriEventSink {
     app: tauri::AppHandle,
     semantic_wake: OnceLock<Arc<SemanticManager>>,
+    startup_notices: Arc<Mutex<Vec<AppNotificationEvent>>>,
+    startup_complete: AtomicBool,
 }
 
 impl TauriEventSink {
-    fn new(app: tauri::AppHandle) -> Self {
+    fn new(app: tauri::AppHandle, startup_notices: Arc<Mutex<Vec<AppNotificationEvent>>>) -> Self {
         Self {
             app,
             semantic_wake: OnceLock::new(),
+            startup_notices,
+            startup_complete: AtomicBool::new(false),
+        }
+    }
+
+    fn mark_startup_complete(&self) {
+        self.startup_complete.store(true, Ordering::SeqCst);
+    }
+
+    fn record_startup_notice(&self, event: &AppNotificationEvent) {
+        if !self.startup_complete.load(Ordering::SeqCst) {
+            if let Ok(mut buf) = self.startup_notices.lock() {
+                if buf.len() < 16 {
+                    buf.push(event.clone());
+                }
+            }
         }
     }
 
@@ -1083,6 +1141,7 @@ impl EventSink for TauriEventSink {
     }
 
     fn emit_app_notification(&self, event: AppNotificationEvent) {
+        self.record_startup_notice(&event);
         let _ = self.app.emit("app-notification", event);
     }
 }
@@ -1093,6 +1152,7 @@ impl SemanticEventSink for TauriEventSink {
     }
 
     fn emit_app_notification(&self, event: AppNotificationEvent) {
+        self.record_startup_notice(&event);
         let _ = self.app.emit("app-notification", event);
     }
 }
@@ -1253,7 +1313,11 @@ pub fn run() {
         })
         .setup(|app| {
             let (db_path, models_dir, backup_path) = app_data_paths(app)?;
-            let tauri_sink = Arc::new(TauriEventSink::new(app.handle().clone()));
+            let startup_notices = Arc::new(Mutex::new(Vec::new()));
+            let tauri_sink = Arc::new(TauriEventSink::new(
+                app.handle().clone(),
+                Arc::clone(&startup_notices),
+            ));
             let event_sink: Arc<dyn EventSink> = tauri_sink.clone();
             let manager_sink: Arc<dyn ManagerEventSink> = tauri_sink.clone();
 
@@ -1278,7 +1342,7 @@ pub fn run() {
             if !recovery.scanning_paused_for_confirmation {
                 let startup_watcher = Arc::clone(&watcher);
                 std::thread::spawn(move || {
-                    let _ = startup_watcher.start_all();
+                    startup_watcher.start_all_with_reporting();
                 });
             }
 
@@ -1291,11 +1355,13 @@ pub fn run() {
             let hotkey = Arc::new(HotkeyCoordinator::new(hotkey_backend));
             let settings = storage.get_settings().unwrap_or_default();
             let _ = hotkey.init_startup(&settings.shortcut, Some(event_sink.as_ref()));
+            tauri_sink.mark_startup_complete();
 
             tracing::info!(
                 stage = "startup",
                 tray_ok = tray_ok,
                 recovered_db = recovery.recovered_from_corruption,
+                scanning_paused = recovery.scanning_paused_for_confirmation,
                 "storage, semantic manager, watcher, tray, and hotkey initialized"
             );
 
@@ -1311,6 +1377,7 @@ pub fn run() {
                 db_path,
                 backup_path,
                 shutdown_done: Arc::new(AtomicBool::new(false)),
+                startup_notices,
             });
             Ok(())
         })

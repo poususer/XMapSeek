@@ -30,7 +30,9 @@ pub fn add_directory_impl(
             let w_bg = Arc::clone(w);
             let dir_id = dir.id;
             std::thread::spawn(move || {
-                let _ = w_bg.watch_and_scan_directory(dir_id);
+                if let Err(err) = w_bg.watch_and_scan_directory(dir_id) {
+                    w_bg.report_background_error(dir_id, &err);
+                }
             });
         }
     }
@@ -65,7 +67,9 @@ pub fn toggle_directory_impl(
         if enabled {
             let w_bg = Arc::clone(w);
             std::thread::spawn(move || {
-                let _ = w_bg.watch_and_scan_directory(dir_id);
+                if let Err(err) = w_bg.watch_and_scan_directory(dir_id) {
+                    w_bg.report_background_error(dir_id, &err);
+                }
             });
         } else {
             w.unwatch_directory(dir_id);
@@ -79,15 +83,36 @@ pub fn rescan_directory_impl(
     watcher: Option<&Arc<LibraryWatcher>>,
     dir_id: Id,
 ) -> Result<(), AppError> {
-    if let Some(w) = watcher {
-        w.trigger_rescan_async(dir_id)?;
+    if dir_id == 0 {
+        storage.write(|conn| crate::storage::settings::set_scanning_paused_reason(conn, None))?;
+        if let Some(w) = watcher {
+            let w_bg = Arc::clone(w);
+            std::thread::spawn(move || {
+                w_bg.start_all_with_reporting();
+            });
+        }
         return Ok(());
     }
+
     let exists = storage
         .read(|conn| directories::get_directory(conn, dir_id))?
         .is_some();
     if !exists {
         return Err(AppError::not_found("Directory not found"));
+    }
+    storage.write(|conn| crate::storage::settings::set_scanning_paused_reason(conn, None))?;
+    if let Some(w) = watcher {
+        if w.is_watching(dir_id) {
+            w.trigger_rescan_async(dir_id)?;
+        } else {
+            let w_bg = Arc::clone(w);
+            std::thread::spawn(move || {
+                if let Err(err) = w_bg.watch_and_scan_directory(dir_id) {
+                    w_bg.report_background_error(dir_id, &err);
+                }
+            });
+        }
+        return Ok(());
     }
     Ok(())
 }
@@ -224,5 +249,5 @@ pub fn remove_exclusion(state: State<'_, AppState>, exclusion_id: Id) -> Result<
 
 #[tauri::command]
 pub fn get_indexing_status(state: State<'_, AppState>) -> Result<IndexingStatus, AppError> {
-    state.watcher.indexing_status()
+    state.indexing_status()
 }

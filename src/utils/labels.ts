@@ -97,6 +97,9 @@ export function humanizeStatusMessage(raw: string | null | undefined): string {
 }
 
 export function notificationText(code: string): string {
+  if (code === 'HOTKEY_CONFLICT') {
+    return '全局快捷键已被其它程序占用，可通过托盘图标打开或在设置中更换';
+  }
   if (code in ERROR_TEXT) {
     return ERROR_TEXT[code as ErrorCode];
   }
@@ -106,9 +109,24 @@ export function notificationText(code: string): string {
       return '操作已完成';
     case 'MODEL_DOWNLOADED':
       return '语义模型已就绪';
+    case 'SCANNING_PAUSED':
+      return '数据库异常恢复后屏蔽规则待确认，已暂停自动扫描';
+    case 'DB_RECOVERED':
+      return '检测到索引库异常，已自动隔离并从配置备份重建';
+    case 'PRECISE_CORPUS_LARGE':
+      return '导图节点较多，建议切换为「轻量极速」本地模型以获得更快体验';
     default:
       return '收到一条系统提示';
   }
+}
+
+export function scanErrorText(code: string | null | undefined): string {
+  if (!code) return '目录扫描出现异常，请重试';
+  if (code === 'OFFLINE') return '目录当前不可访问，请检查路径或磁盘连接';
+  if (code === 'DISK_FULL') return '磁盘空间不足，扫描已暂停';
+  if (code === 'IO_ERROR') return '部分子目录读取失败，已保留原有索引防止误删';
+  if (code in ERROR_TEXT) return ERROR_TEXT[code as ErrorCode];
+  return '目录扫描出现异常，请重试';
 }
 
 export const DIR_STATE_TEXT: Record<DirectoryState, string> = {

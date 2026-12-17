@@ -11,7 +11,7 @@ use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::dto::{
     AppNotificationEvent, DirectoryState, FilesChangedEvent, Id, IndexingProgressEvent,
-    IndexingState, IndexingStatus,
+    IndexingState, IndexingStatus, NotificationLevel,
 };
 use crate::error::AppError;
 use crate::library::exclusion::normalize_canonical_path;
@@ -19,6 +19,7 @@ use crate::library::scanner::{
     index_file_path, is_xmind_file, scan_directory, ScannerConfig, SingleFileOutcome,
 };
 use crate::storage::directories::{get_directory, list_directories, set_directory_state};
+use crate::storage::settings::get_scanning_paused_reason;
 use crate::storage::Storage;
 
 pub const DEFAULT_DEBOUNCE_MS: u64 = 1500;
@@ -98,6 +99,7 @@ pub struct LibraryWatcher {
     watcher: Arc<Mutex<RecommendedWatcher>>,
     state: Arc<Mutex<DebounceState>>,
     progress: Arc<Mutex<ProgressSnapshot>>,
+    last_error: Arc<Mutex<Option<String>>>,
     tx: Sender<WorkerCommand>,
     stop_flag: Arc<AtomicBool>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -121,6 +123,7 @@ impl LibraryWatcher {
 
         let state = Arc::new(Mutex::new(DebounceState::default()));
         let progress = Arc::new(Mutex::new(ProgressSnapshot::default()));
+        let last_error = Arc::new(Mutex::new(None));
         let stop_flag = Arc::new(AtomicBool::new(false));
 
         let handle = Self::spawn_worker(
@@ -129,6 +132,7 @@ impl LibraryWatcher {
             Arc::clone(&sink),
             Arc::clone(&state),
             Arc::clone(&progress),
+            Arc::clone(&last_error),
             Arc::clone(&stop_flag),
             rx,
         );
@@ -140,18 +144,21 @@ impl LibraryWatcher {
             watcher: Arc::new(Mutex::new(watcher)),
             state,
             progress,
+            last_error,
             tx,
             stop_flag,
             worker: Mutex::new(Some(handle)),
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_worker(
         storage: Storage,
         config: WatcherConfig,
         sink: Arc<dyn EventSink>,
         state: Arc<Mutex<DebounceState>>,
         progress: Arc<Mutex<ProgressSnapshot>>,
+        last_error: Arc<Mutex<Option<String>>>,
         stop_flag: Arc<AtomicBool>,
         rx: Receiver<WorkerCommand>,
     ) -> JoinHandle<()> {
@@ -162,7 +169,14 @@ impl LibraryWatcher {
                 match rx.recv_timeout(Duration::from_millis(50)) {
                     Ok(WorkerCommand::Shutdown) => break,
                     Ok(WorkerCommand::ForceRescan(dir_id)) => {
-                        let _ = Self::run_rescan(&storage, &config, &sink, &progress, dir_id);
+                        let _ = Self::run_rescan(
+                            &storage,
+                            &config,
+                            &sink,
+                            &progress,
+                            &last_error,
+                            dir_id,
+                        );
                     }
                     Ok(WorkerCommand::NotifyEvent(res)) => {
                         Self::ingest_notify_event(&state, config.max_dirty_paths, res);
@@ -179,7 +193,14 @@ impl LibraryWatcher {
                             break;
                         }
                         WorkerCommand::ForceRescan(dir_id) => {
-                            let _ = Self::run_rescan(&storage, &config, &sink, &progress, dir_id);
+                            let _ = Self::run_rescan(
+                                &storage,
+                                &config,
+                                &sink,
+                                &progress,
+                                &last_error,
+                                dir_id,
+                            );
                         }
                         WorkerCommand::NotifyEvent(res) => {
                             Self::ingest_notify_event(&state, config.max_dirty_paths, res);
@@ -197,14 +218,23 @@ impl LibraryWatcher {
                     if stop_flag.load(Ordering::SeqCst) {
                         break;
                     }
-                    let _ = Self::run_rescan(&storage, &config, &sink, &progress, dir_id);
+                    let _ =
+                        Self::run_rescan(&storage, &config, &sink, &progress, &last_error, dir_id);
                 }
 
                 for (dir_id, root, paths) in ready_files {
                     if stop_flag.load(Ordering::SeqCst) {
                         break;
                     }
-                    Self::process_dirty_paths(&storage, &config, &sink, dir_id, &root, &paths);
+                    Self::process_dirty_paths(
+                        &storage,
+                        &config,
+                        &sink,
+                        &last_error,
+                        dir_id,
+                        &root,
+                        &paths,
+                    );
                 }
             }
         })
@@ -342,6 +372,7 @@ impl LibraryWatcher {
         config: &WatcherConfig,
         sink: &Arc<dyn EventSink>,
         progress: &Arc<Mutex<ProgressSnapshot>>,
+        last_error: &Arc<Mutex<Option<String>>>,
         dir_id: Id,
     ) -> Result<(), AppError> {
         let cb = |ev: IndexingProgressEvent| {
@@ -355,22 +386,90 @@ impl LibraryWatcher {
             }
             sink.emit_indexing_progress(ev);
         };
-        let report = scan_directory(storage, dir_id, &config.scanner, Some(&cb))?;
-        if report.added > 0 || report.removed > 0 || report.modified > 0 {
-            sink.emit_files_changed(FilesChangedEvent {
-                dir_id,
-                added: report.added,
-                removed: report.removed,
-                modified: report.modified,
-            });
+        match scan_directory(storage, dir_id, &config.scanner, Some(&cb)) {
+            Ok(report) => {
+                if report.offline {
+                    if let Ok(mut e) = last_error.lock() {
+                        *e = Some("OFFLINE".to_string());
+                    }
+                    sink.emit_app_notification(AppNotificationEvent {
+                        level: NotificationLevel::Warn,
+                        code: "OFFLINE".to_string(),
+                        message: "Managed directory is offline or unreachable".to_string(),
+                    });
+                } else if !report.walk_complete || report.walk_errors > 0 {
+                    if let Ok(mut e) = last_error.lock() {
+                        *e = Some("IO_ERROR".to_string());
+                    }
+                    sink.emit_app_notification(AppNotificationEvent {
+                        level: NotificationLevel::Warn,
+                        code: "IO_ERROR".to_string(),
+                        message: "Some subdirectories could not be read during scan".to_string(),
+                    });
+                } else if let Ok(mut e) = last_error.lock() {
+                    *e = None;
+                }
+
+                if report.added > 0 || report.removed > 0 || report.modified > 0 {
+                    sink.emit_files_changed(FilesChangedEvent {
+                        dir_id,
+                        added: report.added,
+                        removed: report.removed,
+                        modified: report.modified,
+                    });
+                }
+                Ok(())
+            }
+            Err(err) => {
+                Self::emit_terminal_error(sink, progress, last_error, dir_id, &err);
+                Err(err)
+            }
         }
-        Ok(())
+    }
+
+    fn emit_terminal_error(
+        sink: &Arc<dyn EventSink>,
+        progress: &Arc<Mutex<ProgressSnapshot>>,
+        last_error: &Arc<Mutex<Option<String>>>,
+        dir_id: Id,
+        err: &AppError,
+    ) {
+        tracing::warn!(
+            stage = "watcher_scan",
+            dir_id = dir_id,
+            code = err.code.as_str(),
+            "directory scan exited with error"
+        );
+        if let Ok(mut e) = last_error.lock() {
+            *e = Some(err.code.as_str().to_string());
+        }
+        let idle = IndexingProgressEvent {
+            state: IndexingState::Idle,
+            current: 0,
+            total: 0,
+            current_file: None,
+        };
+        if let Ok(mut p) = progress.lock() {
+            *p = ProgressSnapshot {
+                state: idle.state,
+                current: idle.current,
+                total: idle.total,
+                current_file: None,
+            };
+        }
+        sink.emit_indexing_progress(idle);
+        sink.emit_app_notification(AppNotificationEvent {
+            level: NotificationLevel::Error,
+            code: err.code.as_str().to_string(),
+            message: format!("Directory scan failed ({})", err.code.as_str()),
+        });
     }
 
     fn process_dirty_paths(
         storage: &Storage,
         config: &WatcherConfig,
         sink: &Arc<dyn EventSink>,
+        last_error: &Arc<Mutex<Option<String>>>,
         dir_id: Id,
         root: &Path,
         paths: &[PathBuf],
@@ -379,6 +478,20 @@ impl LibraryWatcher {
             let _ = storage.write(|conn| {
                 set_directory_state(conn, dir_id, DirectoryState::Offline)?;
                 Ok(())
+            });
+            if let Ok(mut e) = last_error.lock() {
+                *e = Some("OFFLINE".to_string());
+            }
+            sink.emit_app_notification(AppNotificationEvent {
+                level: NotificationLevel::Warn,
+                code: "OFFLINE".to_string(),
+                message: "Managed directory is offline or unreachable".to_string(),
+            });
+            sink.emit_indexing_progress(IndexingProgressEvent {
+                state: IndexingState::Idle,
+                current: 0,
+                total: 0,
+                current_file: None,
             });
             return;
         }
@@ -393,7 +506,22 @@ impl LibraryWatcher {
                 Ok(SingleFileOutcome::Modified) => modified += 1,
                 Ok(SingleFileOutcome::Removed) => removed += 1,
                 Ok(SingleFileOutcome::Unchanged) | Ok(SingleFileOutcome::Failed) => {}
-                Err(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        stage = "watcher_dirty_path",
+                        dir_id = dir_id,
+                        code = err.code.as_str(),
+                        "incremental file indexing failed"
+                    );
+                    if let Ok(mut e) = last_error.lock() {
+                        *e = Some(err.code.as_str().to_string());
+                    }
+                    sink.emit_app_notification(AppNotificationEvent {
+                        level: NotificationLevel::Error,
+                        code: err.code.as_str().to_string(),
+                        message: format!("Incremental indexing failed ({})", err.code.as_str()),
+                    });
+                }
             }
         }
 
@@ -447,6 +575,7 @@ impl LibraryWatcher {
             .read(|conn| get_directory(conn, dir_id))?
             .ok_or_else(|| AppError::not_found("Directory not found"))?;
         if !dir.enabled {
+            self.emit_idle_terminal();
             return Ok(());
         }
         let root = PathBuf::from(&dir.path);
@@ -466,19 +595,77 @@ impl LibraryWatcher {
             &self.config,
             &self.sink,
             &self.progress,
+            &self.last_error,
             dir_id,
         )
+    }
+
+    pub fn is_watching(&self, dir_id: Id) -> bool {
+        self.state
+            .lock()
+            .map(|g| g.watched_roots.contains_key(&dir_id))
+            .unwrap_or(false)
+    }
+
+    pub fn emit_idle_terminal(&self) {
+        let idle = IndexingProgressEvent {
+            state: IndexingState::Idle,
+            current: 0,
+            total: 0,
+            current_file: None,
+        };
+        if let Ok(mut p) = self.progress.lock() {
+            *p = ProgressSnapshot {
+                state: idle.state,
+                current: idle.current,
+                total: idle.total,
+                current_file: None,
+            };
+        }
+        self.sink.emit_indexing_progress(idle);
+    }
+
+    pub fn report_background_error(&self, dir_id: Id, err: &AppError) {
+        Self::emit_terminal_error(&self.sink, &self.progress, &self.last_error, dir_id, err);
     }
 
     /// Watches and scans all enabled directories at startup.
     pub fn start_all(&self) -> Result<(), AppError> {
         let dirs = self.storage.read(list_directories)?;
+        let mut any_enabled = false;
         for dir in dirs {
             if dir.enabled {
+                any_enabled = true;
                 self.watch_and_scan_directory(dir.id)?;
             }
         }
+        if !any_enabled {
+            self.emit_idle_terminal();
+        }
         Ok(())
+    }
+
+    /// Watches and scans all enabled directories while guaranteeing terminal progress and error notifications.
+    pub fn start_all_with_reporting(&self) {
+        let dirs = match self.storage.read(list_directories) {
+            Ok(d) => d,
+            Err(err) => {
+                self.report_background_error(0, &err);
+                return;
+            }
+        };
+        let mut any_enabled = false;
+        for dir in dirs {
+            if dir.enabled {
+                any_enabled = true;
+                if let Err(err) = self.watch_and_scan_directory(dir.id) {
+                    self.report_background_error(dir.id, &err);
+                }
+            }
+        }
+        if !any_enabled {
+            self.emit_idle_terminal();
+        }
     }
 
     pub fn unwatch_directory(&self, dir_id: Id) {
@@ -519,7 +706,8 @@ impl LibraryWatcher {
 
     pub fn indexing_status(&self) -> Result<IndexingStatus, AppError> {
         let snap = self.progress.lock().map(|g| g.clone()).unwrap_or_default();
-        let (failed_files, embed_pending) = self.storage.read(|conn| {
+        let last_error = self.last_error.lock().ok().and_then(|g| g.clone());
+        let (failed_files, embed_pending, paused_reason) = self.storage.read(|conn| {
             let failed: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM files f
                  JOIN directories d ON d.id = f.dir_id
@@ -549,7 +737,8 @@ impl LibraryWatcher {
             } else {
                 0
             };
-            Ok((failed.max(0) as u64, pending.max(0) as u64))
+            let paused_reason = get_scanning_paused_reason(conn)?;
+            Ok((failed.max(0) as u64, pending.max(0) as u64, paused_reason))
         })?;
 
         Ok(IndexingStatus {
@@ -559,6 +748,9 @@ impl LibraryWatcher {
             current_file: snap.current_file,
             failed_files,
             embed_pending,
+            paused_reason,
+            last_error,
+            startup_notices: None,
         })
     }
 

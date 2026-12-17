@@ -8,19 +8,23 @@ use std::thread;
 use std::time::Duration;
 
 use fixtures::temp_workspace;
+use xmapseek_lib::desktop::keystore::MemoryKeystore;
 use xmapseek_lib::dto::{
-    ModelDownloadProgressEvent, ModelDownloadSource, ModelDownloadState, ModelPackageState,
-    ModelTier,
+    AppNotificationEvent, ModelDownloadProgressEvent, ModelDownloadSource, ModelDownloadState,
+    ModelPackageState, ModelTier, SemanticProgressEvent,
 };
 use xmapseek_lib::error::ErrorCode;
 use xmapseek_lib::semantic::download::{
     download_and_install_model, sha256_hex, DownloadConfig, DownloadProgressSink,
 };
+use xmapseek_lib::semantic::manager::SemanticManager;
 use xmapseek_lib::semantic::manifest::{
     inspect_package_status, installed_model_dir, staging_model_dir, ManifestModelSpec, MirrorUrls,
-    ModelFileSpec,
+    ModelFileSpec, ModelManifest,
 };
+use xmapseek_lib::semantic::worker::{SemanticEventSink, WorkerConfig};
 use xmapseek_lib::semantic::PoolingKind;
+use xmapseek_lib::storage::Storage;
 
 #[derive(Default)]
 struct CaptureProgress {
@@ -31,6 +35,11 @@ impl DownloadProgressSink for CaptureProgress {
     fn on_progress(&self, event: ModelDownloadProgressEvent) {
         self.events.lock().unwrap().push(event);
     }
+}
+
+impl SemanticEventSink for CaptureProgress {
+    fn emit_semantic_progress(&self, _event: SemanticProgressEvent) {}
+    fn emit_app_notification(&self, _event: AppNotificationEvent) {}
 }
 
 fn minimal_valid_tokenizer_bytes() -> Vec<u8> {
@@ -352,5 +361,229 @@ fn download_restarts_from_zero_when_etag_changes_or_server_returns_200() {
 
     stop.store(true, Ordering::SeqCst);
     handle.join().unwrap();
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+fn spawn_stalled_stream_server(
+    total_len: usize,
+    initial_chunk: Vec<u8>,
+) -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+
+    let handle = thread::spawn(move || {
+        let mut held_streams = Vec::new();
+        while !stop_bg.load(Ordering::SeqCst) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = stream.read(&mut req_buf);
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {total_len}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(hdr.as_bytes());
+            let _ = stream.write_all(&initial_chunk);
+            let _ = stream.flush();
+            // Keep socket open without sending remaining bytes to simulate hung/stalled network.
+            held_streams.push(stream);
+        }
+    });
+
+    (format!("http://{addr}"), stop, handle)
+}
+
+#[test]
+fn download_stall_timeout_aborts_hung_stream_and_releases_lock() {
+    let ws = temp_workspace("xms_dl_stall");
+    let models_root = ws.join("models");
+    let onnx_bytes = vec![0x66u8; 64 * 1024];
+    let tok_bytes = minimal_valid_tokenizer_bytes();
+
+    let (stall_url, stop_stall, h_stall) =
+        spawn_stalled_stream_server(onnx_bytes.len(), onnx_bytes[..512].to_vec());
+    let (ok_url, _hits, stop_ok, h_ok) = spawn_range_server(
+        onnx_bytes.clone(),
+        tok_bytes.clone(),
+        "\"ok-v1\"",
+        false,
+        false,
+    );
+
+    let mut stall_spec = make_spec(&stall_url, &onnx_bytes, &tok_bytes, false);
+    stall_spec.files[0].mirrors.hf_mirror = format!("{stall_url}/model.onnx");
+    let ok_spec = make_spec(&ok_url, &onnx_bytes, &tok_bytes, false);
+
+    let storage = Storage::open(&ws.join("stall.db")).unwrap();
+    let sink = Arc::new(CaptureProgress::default());
+    let mgr = SemanticManager::with_dependencies(
+        storage,
+        models_root.clone(),
+        ModelManifest {
+            manifest_version: 1,
+            signature_alg: "sha256-canonical-v1".into(),
+            models: vec![stall_spec],
+        },
+        Arc::new(MemoryKeystore::new()),
+        sink.clone(),
+        WorkerConfig {
+            idle_poll_interval: Duration::from_secs(30),
+            ..Default::default()
+        },
+        DownloadConfig {
+            connect_timeout: Duration::from_secs(1),
+            stall_timeout: Duration::from_millis(200),
+            retry_backoffs: vec![Duration::from_millis(10)],
+            skip_ort_trial_load_for_unit_test: true,
+        },
+    )
+    .unwrap();
+
+    let started = std::time::Instant::now();
+    let err = mgr
+        .download_model(ModelTier::Fast, ModelDownloadSource::HfMirror)
+        .unwrap_err();
+    let elapsed = started.elapsed();
+    assert_eq!(err.code, ErrorCode::Timeout);
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "stall timeout took too long: {elapsed:?}"
+    );
+    assert!(sink
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| e.state == ModelDownloadState::Failed));
+
+    // Lock must be released after timeout so a follow-up download does NOT fail with Busy.
+    let cancel = Arc::new(AtomicBool::new(false));
+    let out = download_and_install_model(
+        &models_root,
+        &ok_spec,
+        ModelDownloadSource::HfMirror,
+        &DownloadConfig {
+            connect_timeout: Duration::from_secs(1),
+            stall_timeout: Duration::from_secs(3),
+            retry_backoffs: vec![Duration::from_millis(10)],
+            skip_ort_trial_load_for_unit_test: true,
+        },
+        &cancel,
+        sink.as_ref(),
+    )
+    .unwrap();
+    assert_eq!(out.total_bytes, (onnx_bytes.len() + tok_bytes.len()) as u64);
+
+    mgr.shutdown();
+    stop_stall.store(true, Ordering::SeqCst);
+    stop_ok.store(true, Ordering::SeqCst);
+    h_stall.join().unwrap();
+    h_ok.join().unwrap();
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn download_cancel_immediately_wakes_blocked_stream_and_releases_lock() {
+    let ws = temp_workspace("xms_dl_cancel_wake");
+    let models_root = ws.join("models");
+    let onnx_bytes = vec![0x77u8; 64 * 1024];
+    let tok_bytes = minimal_valid_tokenizer_bytes();
+
+    let (stall_url, stop_stall, h_stall) =
+        spawn_stalled_stream_server(onnx_bytes.len(), onnx_bytes[..1024].to_vec());
+    let (ok_url, _hits, stop_ok, h_ok) = spawn_range_server(
+        onnx_bytes.clone(),
+        tok_bytes.clone(),
+        "\"ok-v2\"",
+        false,
+        false,
+    );
+    let mut stall_spec = make_spec(&stall_url, &onnx_bytes, &tok_bytes, false);
+    stall_spec.files[0].mirrors.hf_mirror = format!("{stall_url}/model.onnx");
+    let mut ok_spec = make_spec(&ok_url, &onnx_bytes, &tok_bytes, false);
+    ok_spec.tier = ModelTier::Precise;
+
+    let storage = Storage::open(&ws.join("cancel.db")).unwrap();
+    let sink = Arc::new(CaptureProgress::default());
+    let mgr = Arc::new(
+        SemanticManager::with_dependencies(
+            storage,
+            models_root.clone(),
+            ModelManifest {
+                manifest_version: 1,
+                signature_alg: "sha256-canonical-v1".into(),
+                models: vec![stall_spec, ok_spec],
+            },
+            Arc::new(MemoryKeystore::new()),
+            sink.clone(),
+            WorkerConfig {
+                idle_poll_interval: Duration::from_secs(30),
+                ..Default::default()
+            },
+            DownloadConfig {
+                connect_timeout: Duration::from_secs(2),
+                // Long stall timeout so only cancel can interrupt the blocked stream read.
+                stall_timeout: Duration::from_secs(30),
+                retry_backoffs: vec![Duration::from_secs(1)],
+                skip_ort_trial_load_for_unit_test: true,
+            },
+        )
+        .unwrap(),
+    );
+
+    let mgr_bg = Arc::clone(&mgr);
+    let dl_thread = thread::spawn(move || {
+        mgr_bg.download_model(ModelTier::Fast, ModelDownloadSource::HfMirror)
+    });
+
+    // Wait until download enters streaming read loop.
+    let wait_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !sink
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| e.state == ModelDownloadState::Downloading && e.downloaded > 0)
+    {
+        assert!(
+            std::time::Instant::now() < wait_deadline,
+            "download did not reach streaming phase"
+        );
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    let cancel_started = std::time::Instant::now();
+    mgr.cancel_model_download().unwrap();
+    let dl_res = dl_thread.join().unwrap();
+    let wake_elapsed = cancel_started.elapsed();
+
+    assert_eq!(dl_res.unwrap_err().code, ErrorCode::Cancelled);
+    assert!(
+        wake_elapsed < Duration::from_secs(1),
+        "cancel took too long to wake blocked read: {wake_elapsed:?}"
+    );
+    assert!(sink
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| e.state == ModelDownloadState::Failed));
+
+    // Confirm download_lock was released: a follow-up download succeeds immediately instead of returning Busy.
+    let next_out = mgr
+        .download_model(ModelTier::Precise, ModelDownloadSource::HfMirror)
+        .unwrap();
+    assert_eq!(next_out.tier, ModelTier::Precise);
+
+    mgr.shutdown();
+    stop_stall.store(true, Ordering::SeqCst);
+    stop_ok.store(true, Ordering::SeqCst);
+    h_stall.join().unwrap();
+    h_ok.join().unwrap();
     let _ = std::fs::remove_dir_all(&ws);
 }

@@ -236,6 +236,13 @@ export interface IndexingStatus {
   currentFile: string | null;
   failedFiles: number;
   embedPending: number;
+  pausedReason?: string | null;
+  lastError?: string | null;
+  startupNotices?: {
+    level: 'info' | 'warn' | 'error';
+    code: string;
+    message: string;
+  }[] | null;
 }
 
 export interface CopyBranchResult {

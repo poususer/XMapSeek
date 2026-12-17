@@ -6,25 +6,35 @@ use std::time::Duration;
 use fixtures::{build_xmind_json_bytes, temp_workspace, write_xmind_file, FixtureTopic};
 use notify::event::{CreateKind, ModifyKind, RenameMode};
 use notify::{Event, EventKind};
-use xmapseek_lib::dto::{AppNotificationEvent, FilesChangedEvent, IndexingProgressEvent};
+use xmapseek_lib::commands::library::rescan_directory_impl;
+use xmapseek_lib::dto::{
+    AppNotificationEvent, DirectoryState, FilesChangedEvent, IndexingProgressEvent, IndexingState,
+};
 use xmapseek_lib::library::exclusion::add_directory_checked;
 use xmapseek_lib::library::scanner::ScannerConfig;
 use xmapseek_lib::library::watcher::{EventSink, LibraryWatcher, WatcherConfig};
+use xmapseek_lib::storage::directories::get_directory;
 use xmapseek_lib::storage::files::get_file_by_key;
 use xmapseek_lib::storage::topics::list_topics_by_file;
 use xmapseek_lib::storage::Storage;
 
 #[derive(Default)]
 struct RecordingSink {
+    progress: Mutex<Vec<IndexingProgressEvent>>,
     files_changed: Mutex<Vec<FilesChangedEvent>>,
+    notifications: Mutex<Vec<AppNotificationEvent>>,
 }
 
 impl EventSink for RecordingSink {
-    fn emit_indexing_progress(&self, _event: IndexingProgressEvent) {}
+    fn emit_indexing_progress(&self, event: IndexingProgressEvent) {
+        self.progress.lock().unwrap().push(event);
+    }
     fn emit_files_changed(&self, event: FilesChangedEvent) {
         self.files_changed.lock().unwrap().push(event);
     }
-    fn emit_app_notification(&self, _event: AppNotificationEvent) {}
+    fn emit_app_notification(&self, event: AppNotificationEvent) {
+        self.notifications.lock().unwrap().push(event);
+    }
 }
 
 #[test]
@@ -112,6 +122,87 @@ fn watcher_debounces_atomic_replacement_and_rescans_on_overflow() {
         );
         std::thread::sleep(Duration::from_millis(30));
     }
+
+    watcher.shutdown();
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn watcher_offline_and_failed_rescan_always_emit_idle_and_notification() {
+    let ws = temp_workspace("xms_lib_watch_offline");
+    let root = ws.join("maps");
+    std::fs::create_dir_all(&root).unwrap();
+    write_xmind_file(
+        &root.join("one.xmind"),
+        &[("s1", "Main", FixtureTopic::simple("r1", "Ok"))],
+    );
+
+    let storage = Storage::open(&ws.join("watch_offline.db")).unwrap();
+    let dir = storage
+        .write(|conn| Ok(add_directory_checked(conn, root.to_str().unwrap(), None)?.0))
+        .unwrap();
+
+    let sink = Arc::new(RecordingSink::default());
+    let watcher = Arc::new(
+        LibraryWatcher::start(
+            storage.clone(),
+            WatcherConfig {
+                debounce_ms: 80,
+                max_dirty_paths: 16,
+                scanner: ScannerConfig {
+                    sharing_retry_delays_ms: [10, 20, 30],
+                },
+            },
+            sink.clone(),
+        )
+        .unwrap(),
+    );
+
+    watcher.watch_and_scan_directory(dir.id).unwrap();
+    sink.progress.lock().unwrap().clear();
+    sink.notifications.lock().unwrap().clear();
+
+    // Remove directory on disk so it becomes unreachable/offline, then trigger async rescan.
+    std::fs::remove_dir_all(&root).unwrap();
+    rescan_directory_impl(&storage, Some(&watcher), dir.id).unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let saw_idle = sink
+            .progress
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.state == IndexingState::Idle);
+        let saw_offline_notice = sink
+            .notifications
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|n| n.code == "OFFLINE");
+        if saw_idle && saw_offline_notice {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "offline rescan did not emit terminal Idle and OFFLINE notification; progress={:?}, notices={:?}",
+            sink.progress.lock().unwrap(),
+            sink.notifications.lock().unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let status = watcher.indexing_status().unwrap();
+    assert_eq!(status.state, IndexingState::Idle);
+    assert_eq!(status.last_error.as_deref(), Some("OFFLINE"));
+    assert_eq!(
+        storage
+            .read(|conn| get_directory(conn, dir.id))
+            .unwrap()
+            .unwrap()
+            .state,
+        DirectoryState::Offline
+    );
 
     watcher.shutdown();
     let _ = std::fs::remove_dir_all(&ws);

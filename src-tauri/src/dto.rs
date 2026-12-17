@@ -299,6 +299,12 @@ pub struct IndexingStatus {
     pub current_file: Option<String>,
     pub failed_files: u64,
     pub embed_pending: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_notices: Option<Vec<AppNotificationEvent>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

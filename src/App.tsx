@@ -16,6 +16,7 @@ import { useToast } from './hooks/useToast';
 import { useWorkspace } from './hooks/useWorkspace';
 import { ipc } from './lib/ipc';
 import type { Capsule, Hit, Id, PathFilter, SearchMode } from './lib/types';
+import { resolveEscapeLayer } from './utils/escape';
 import { describeLocate, errorText } from './utils/labels';
 import { hideWindow, onWindowShown } from './utils/tauriWindow';
 
@@ -133,12 +134,20 @@ export function App() {
       const mod = e.ctrlKey || e.metaKey;
 
       if (e.key === 'Escape') {
+        if (e.defaultPrevented) return;
         e.preventDefault();
-        if (settingsOpen) setSettingsOpen(false);
-        else if (query) {
+        const layer = resolveEscapeLayer({
+          contextMenuOpen: false,
+          settingsOpen,
+          hasQueryOrScope: Boolean(query || scope.length > 0),
+        });
+        if (layer === 'settings') setSettingsOpen(false);
+        else if (layer === 'queryOrScope') {
           setQuery('');
           setScope([]);
-        } else void hideWindow();
+        } else {
+          void hideWindow();
+        }
         return;
       }
       if (mod && e.key === ',') {
@@ -183,7 +192,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [copyHit, hit, hits, openHit, query, settingsOpen]);
+  }, [copyHit, hit, hits, openHit, query, scope.length, settingsOpen]);
 
   const toggleScope = useCallback((key: string) => {
     setScope((s) => (s.includes(key) ? s.filter((k) => k !== key) : [...s, key]));
@@ -296,6 +305,10 @@ export function App() {
             directories={ws.directories}
             indexing={ws.indexing}
             loaded={ws.loaded}
+            initError={ws.initError}
+            onRetryInit={() => void ws.retryInit()}
+            onRetryScan={() => void ws.retryScan()}
+            onConfirmResumeScanning={() => void ws.confirmResumeScanning()}
             onPick={pickRecent}
             onClearRecent={clearRecent}
             onOpenSettings={() => setSettingsOpen(true)}

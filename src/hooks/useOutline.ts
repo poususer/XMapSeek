@@ -12,9 +12,11 @@ export interface OutlineState {
 /** 按需加载整图只读大纲（仅在用户切换至整图大纲视图时触发），带文件维度缓存 */
 export function useOutline(fileId: Id | null, enabled: boolean, revision: number): OutlineState {
   const cache = useRef(new Map<Id, Outline>());
+  const epochRef = useRef(0);
   const [state, setState] = useState<OutlineState>({ outline: null, loading: false, error: null });
 
   useEffect(() => {
+    epochRef.current += 1;
     cache.current.clear();
   }, [revision]);
 
@@ -28,15 +30,19 @@ export function useOutline(fileId: Id | null, enabled: boolean, revision: number
       return;
     }
     let alive = true;
+    const reqEpoch = epochRef.current;
     setState({ outline: null, loading: true, error: null });
     ipc
       .getOutline(fileId)
       .then((outline) => {
+        if (epochRef.current !== reqEpoch) return;
         cache.current.set(fileId, outline);
         if (alive) setState({ outline, loading: false, error: null });
       })
       .catch((err: unknown) => {
-        if (alive) setState({ outline: null, loading: false, error: errorText(err) });
+        if (alive && epochRef.current === reqEpoch) {
+          setState({ outline: null, loading: false, error: errorText(err) });
+        }
       });
     return () => {
       alive = false;

@@ -6,7 +6,9 @@ use std::time::Duration;
 use fixtures::{temp_workspace, write_xmind_file, FixtureTopic};
 use xmapseek_lib::dto::DirectoryState;
 use xmapseek_lib::library::exclusion::add_directory_checked;
-use xmapseek_lib::library::scanner::{scan_directory, ScannerConfig};
+use xmapseek_lib::library::scanner::{
+    scan_directory, scan_directory_with_items, ScannerConfig, WalkItem,
+};
 use xmapseek_lib::storage::directories::get_directory;
 use xmapseek_lib::storage::files::{get_file_by_key, list_files_by_dir};
 use xmapseek_lib::storage::topics::list_topics_by_file;
@@ -162,5 +164,70 @@ fn scanner_retries_windows_sharing_violation_and_marks_stale_if_still_locked() {
     );
 
     drop(_exclusive);
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn scanner_incomplete_walk_preserves_existing_index_on_subdir_error() {
+    let ws = temp_workspace("xms_lib_walk_err");
+    let root = ws.join("maps");
+    std::fs::create_dir_all(&root).unwrap();
+
+    let keep_file = root.join("keep/a.xmind");
+    let hidden_subdir_file = root.join("restricted/b.xmind");
+    write_xmind_file(
+        &keep_file,
+        &[("s1", "Main", FixtureTopic::simple("k1", "KeepNode"))],
+    );
+    write_xmind_file(
+        &hidden_subdir_file,
+        &[("s1", "Main", FixtureTopic::simple("r1", "RestrictedNode"))],
+    );
+
+    let storage = Storage::open(&ws.join("walk_err.db")).unwrap();
+    let dir = storage
+        .write(|conn| Ok(add_directory_checked(conn, root.to_str().unwrap(), None)?.0))
+        .unwrap();
+
+    let cfg = ScannerConfig {
+        sharing_retry_delays_ms: [10, 20, 30],
+    };
+
+    let full_rep = scan_directory(&storage, dir.id, &cfg, None).unwrap();
+    assert_eq!(full_rep.added, 2);
+    assert!(full_rep.walk_complete);
+    assert_eq!(full_rep.walk_errors, 0);
+
+    // Simulate WalkDir failing inside a subdirectory (depth > 0) while root remains reachable.
+    let partial_items = vec![
+        WalkItem::File(keep_file),
+        WalkItem::Error {
+            depth: 1,
+            reason: "Access is denied".to_string(),
+        },
+    ];
+    let err_rep = scan_directory_with_items(&storage, dir.id, &cfg, None, partial_items).unwrap();
+    assert!(!err_rep.offline);
+    assert!(!err_rep.walk_complete);
+    assert_eq!(err_rep.walk_errors, 1);
+    assert_eq!(err_rep.removed, 0);
+
+    // Both files and their topics must remain intact (no vanished-file diff deletion!).
+    let files = storage
+        .read(|conn| list_files_by_dir(conn, dir.id))
+        .unwrap();
+    assert_eq!(files.len(), 2);
+    let lost_rec = storage
+        .read(|conn| get_file_by_key(conn, dir.id, "restricted/b.xmind"))
+        .unwrap()
+        .expect("file in unreadable subdir must not be deleted");
+    assert_eq!(
+        storage
+            .read(|conn| list_topics_by_file(conn, lost_rec.id))
+            .unwrap()
+            .len(),
+        1
+    );
+
     let _ = std::fs::remove_dir_all(&ws);
 }

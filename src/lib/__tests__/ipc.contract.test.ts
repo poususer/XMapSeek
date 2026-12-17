@@ -160,6 +160,19 @@ describe('xms.ipc 1.0.0 contract', () => {
       cloudConsent: true,
     });
     expect(semStatus.hasApiKey).toBe(true);
+    expect(semStatus.ready).toBe(true);
+    const revokedStatus = await client.configureSemantic({
+      provider: 'openai',
+      model: 'text-embedding-3-small',
+      cloudConsent: false,
+    });
+    expect(revokedStatus.config.cloudConsent).toBe(false);
+    expect(revokedStatus.ready).toBe(false);
+    await client.configureSemantic({
+      provider: 'openai',
+      model: 'text-embedding-3-small',
+      cloudConsent: true,
+    });
     const testConn = await client.testSemanticConnection();
     expect(testConn.ok).toBe(true);
     await client.clearApiKey();

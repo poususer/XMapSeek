@@ -5,19 +5,19 @@ use std::time::Duration;
 
 use fixtures::{temp_workspace, write_xmind_file, FixtureTopic};
 use rusqlite::Connection;
-use xmapseek_lib::commands::library::add_exclusion_impl;
+use xmapseek_lib::commands::library::{add_exclusion_impl, rescan_directory_impl};
 use xmapseek_lib::commands::search::search_with_semantic_impl;
 use xmapseek_lib::commands::semantic::configure_semantic_impl;
 use xmapseek_lib::commands::tree::get_local_tree_impl;
 use xmapseek_lib::desktop::keystore::MemoryKeystore;
 use xmapseek_lib::dto::{
-    AppNotificationEvent, ExclusionKind, FilesChangedEvent, IndexingProgressEvent, SearchMode,
-    SearchRequest, SemanticConfig, SemanticProvider, Settings,
+    AppNotificationEvent, ExclusionKind, FilesChangedEvent, IndexingProgressEvent, IndexingState,
+    SearchMode, SearchRequest, SemanticConfig, SemanticProvider, Settings,
 };
 use xmapseek_lib::error::{AppError, ErrorCode};
 use xmapseek_lib::library::exclusion::add_directory_checked;
 use xmapseek_lib::library::scanner::{scan_directory, ScannerConfig};
-use xmapseek_lib::library::watcher::EventSink;
+use xmapseek_lib::library::watcher::{EventSink, LibraryWatcher, WatcherConfig};
 use xmapseek_lib::search::retriever::SearchCancellation;
 use xmapseek_lib::semantic::download::DownloadConfig;
 use xmapseek_lib::semantic::manager::{NoopManagerSink, SemanticManager};
@@ -300,5 +300,87 @@ fn gate_g10_dimension_mismatch_rate_limit_and_lexical_fallback() {
     assert_eq!(resp.total, 1);
 
     mgr.shutdown();
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn gate_g10_db_recovery_paused_scan_persists_exposes_status_and_resumes_on_confirm() {
+    let ws = temp_workspace("xms_g10_paused_resume");
+    let maps = ws.join("maps");
+    write_xmind_file(
+        &maps.join("sample.xmind"),
+        &[("s1", "Main", FixtureTopic::simple("t1", "RecoveredTopic"))],
+    );
+
+    let db_path = ws.join("paused.db");
+    let bad_backup = ws.join("bad_backup.json");
+    std::fs::write(&db_path, b"CORRUPT_DB_BYTES").unwrap();
+    std::fs::write(&bad_backup, b"{invalid-json").unwrap();
+
+    let sink = Arc::new(CaptureSink::default());
+    let first = open_storage_with_recovery(&db_path, &bad_backup, Some(sink.as_ref())).unwrap();
+    assert!(first.recovered_from_corruption);
+    assert!(first.scanning_paused_for_confirmation);
+    drop(first.storage);
+
+    // Reopening before user confirmation MUST stay paused (persisted in settings).
+    let reopened = open_storage_with_recovery(&db_path, &bad_backup, Some(sink.as_ref())).unwrap();
+    assert!(!reopened.recovered_from_corruption);
+    assert!(reopened.scanning_paused_for_confirmation);
+
+    // Add a directory while paused, and verify indexing_status exposes paused_reason to frontend.
+    let dir = reopened
+        .storage
+        .write(|conn| Ok(add_directory_checked(conn, maps.to_str().unwrap(), None)?.0))
+        .unwrap();
+    let watcher = Arc::new(
+        LibraryWatcher::start(
+            reopened.storage.clone(),
+            WatcherConfig {
+                debounce_ms: 80,
+                max_dirty_paths: 16,
+                scanner: ScannerConfig {
+                    sharing_retry_delays_ms: [10, 20, 30],
+                },
+            },
+            sink,
+        )
+        .unwrap(),
+    );
+    let paused_status = watcher.indexing_status().unwrap();
+    assert!(paused_status.paused_reason.is_some());
+    assert!(reopened
+        .storage
+        .read(|conn| list_files_by_dir(conn, dir.id))
+        .unwrap()
+        .is_empty());
+
+    // User confirms & resumes scanning via rescan_directory_impl(0) -> clears pause & scans dirs.
+    rescan_directory_impl(&reopened.storage, Some(&watcher), 0).unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let st = watcher.indexing_status().unwrap();
+        let files = reopened
+            .storage
+            .read(|conn| list_files_by_dir(conn, dir.id))
+            .unwrap();
+        if st.paused_reason.is_none() && st.state == IndexingState::Idle && files.len() == 1 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "confirm resume did not clear paused_reason and index directory: status={st:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    watcher.shutdown();
+    drop(reopened.storage);
+
+    // Subsequent startup is no longer paused.
+    let after_confirm = open_storage_with_recovery(&db_path, &bad_backup, None).unwrap();
+    assert!(!after_confirm.scanning_paused_for_confirmation);
+
     let _ = std::fs::remove_dir_all(&ws);
 }

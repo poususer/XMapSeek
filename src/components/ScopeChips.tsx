@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Capsule, Directory, Exclusion, Id } from '../lib/types';
+import { registerCaptureEscape } from '../utils/escape';
 import { Icon } from './ui/Icon';
 
 export function capsuleKey(c: Pick<Capsule, 'dirId' | 'subdir'>): string {
@@ -44,17 +45,14 @@ export function ScopeChips({
         setRestoreOpen(false);
       }
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setMenu(null);
-        setRestoreOpen(false);
-      }
-    };
     document.addEventListener('mousedown', onDown);
-    window.addEventListener('keydown', onKey);
+    const offEsc = registerCaptureEscape(true, () => {
+      setMenu(null);
+      setRestoreOpen(false);
+    });
     return () => {
       document.removeEventListener('mousedown', onDown);
-      window.removeEventListener('keydown', onKey);
+      offEsc();
     };
   }, [menu, restoreOpen]);
 

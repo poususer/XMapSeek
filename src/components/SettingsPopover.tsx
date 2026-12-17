@@ -191,7 +191,30 @@ export function SettingsPopover({
     if (ok) setApiKeyDraft('');
   };
 
+  const handleCloudConsentChange = async (next: boolean) => {
+    const prev = cloudConsent;
+    setCloudConsent(next);
+    if (!next && sem?.config.provider === 'openai') {
+      setSemBusy(true);
+      setConnTest(null);
+      const updated = await ws.configureSemantic({
+        provider: 'openai',
+        baseUrl: openaiUrl.trim() || undefined,
+        model: openaiModel.trim() || undefined,
+        cloudConsent: false,
+      });
+      setSemBusy(false);
+      if (!updated) {
+        setCloudConsent(sem.config.cloudConsent ?? prev);
+      }
+    }
+  };
+
   const saveOpenAi = async (runTest: boolean) => {
+    if (!cloudConsent && sem?.config.provider === 'openai' && sem.config.cloudConsent !== true) {
+      ws.notifyWarn('需要先确认云端外发说明才能继续');
+      return;
+    }
     setSemBusy(true);
     setConnTest(null);
     if (apiKeyDraft.trim()) {
@@ -254,6 +277,19 @@ export function SettingsPopover({
                 </button>
               )}
             </div>
+            {ws.indexing?.pausedReason && (
+              <div className="sem-warn sem-warn--action" role="status">
+                <Icon name="alert" size={13} />
+                <span>数据库异常恢复后屏蔽规则待确认，已暂停自动扫描</span>
+                <button
+                  type="button"
+                  className="btn btn--sm btn--primary"
+                  onClick={() => void ws.confirmResumeScanning()}
+                >
+                  确认恢复扫描
+                </button>
+              </div>
+            )}
             {ws.directories.length === 0 && (
               <p className="pop__empty">还没有目录，选择文件夹或粘贴路径添加</p>
             )}
@@ -269,6 +305,7 @@ export function SettingsPopover({
                     <div className="dir__stat">
                       <span className={`dot dot--${d.state}`} />
                       {DIR_STATE_TEXT[d.state]} · {d.fileCount} 份
+                      {d.state === 'offline' && '（请检查路径或磁盘连接后重试）'}
                     </div>
                   </div>
                   {confirmId === d.id ? (
@@ -694,7 +731,8 @@ export function SettingsPopover({
                   <Switch
                     label="确认向云端接口发送节点文本"
                     checked={cloudConsent}
-                    onChange={setCloudConsent}
+                    disabled={semBusy}
+                    onChange={(v) => void handleCloudConsentChange(v)}
                   />
                 </label>
 

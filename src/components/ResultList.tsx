@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import type { Hit, Id } from '../lib/types';
+import { registerCaptureEscape } from '../utils/escape';
 import { matchTags } from '../utils/labels';
 import { displayFileName, findRanges } from '../utils/text';
 import { Highlight } from './ui/Highlight';
@@ -46,14 +47,11 @@ export function ResultList({
         setMenu(null);
       }
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setMenu(null);
-    };
     document.addEventListener('mousedown', onDown);
-    window.addEventListener('keydown', onKey);
+    const offEsc = registerCaptureEscape(true, () => setMenu(null));
     return () => {
       document.removeEventListener('mousedown', onDown);
-      window.removeEventListener('keydown', onKey);
+      offEsc();
     };
   }, [menu]);
 

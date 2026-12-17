@@ -1,5 +1,5 @@
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -9,6 +9,7 @@ use reqwest::header::{CONTENT_RANGE, ETAG, IF_RANGE, RANGE, RETRY_AFTER};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::sync::Notify;
 
 use crate::dto::{ModelDownloadProgressEvent, ModelDownloadSource, ModelDownloadState, ModelTier};
 use crate::error::{AppError, ErrorCode};
@@ -80,6 +81,19 @@ pub fn download_and_install_model(
     cancel: &Arc<AtomicBool>,
     sink: &dyn DownloadProgressSink,
 ) -> Result<DownloadOutcome, AppError> {
+    download_and_install_model_with_notify(models_root, model, source, config, cancel, None, sink)
+}
+
+/// Same as `download_and_install_model`, with an optional `Notify` for immediate cancellation wakeup.
+pub fn download_and_install_model_with_notify(
+    models_root: &Path,
+    model: &ManifestModelSpec,
+    source: ModelDownloadSource,
+    config: &DownloadConfig,
+    cancel: &Arc<AtomicBool>,
+    cancel_notify: Option<Arc<Notify>>,
+    sink: &dyn DownloadProgressSink,
+) -> Result<DownloadOutcome, AppError> {
     if tokio::runtime::Handle::try_current().is_ok() {
         let models_root = models_root.to_path_buf();
         let model = model.clone();
@@ -87,13 +101,29 @@ pub fn download_and_install_model(
         let cancel = Arc::clone(cancel);
         return std::thread::scope(|s| {
             s.spawn(|| {
-                download_and_install_sync(&models_root, &model, source, &config, &cancel, sink)
+                download_and_install_sync(
+                    &models_root,
+                    &model,
+                    source,
+                    &config,
+                    &cancel,
+                    cancel_notify.as_deref(),
+                    sink,
+                )
             })
             .join()
             .map_err(|_| AppError::internal("Model download thread panicked"))?
         });
     }
-    download_and_install_sync(models_root, model, source, config, cancel, sink)
+    download_and_install_sync(
+        models_root,
+        model,
+        source,
+        config,
+        cancel,
+        cancel_notify.as_deref(),
+        sink,
+    )
 }
 
 fn download_and_install_sync(
@@ -102,15 +132,41 @@ fn download_and_install_sync(
     source: ModelDownloadSource,
     config: &DownloadConfig,
     cancel: &Arc<AtomicBool>,
+    cancel_notify: Option<&Notify>,
+    sink: &dyn DownloadProgressSink,
+) -> Result<DownloadOutcome, AppError> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| AppError::internal(format!("Failed to build download runtime: {e}")))?;
+
+    rt.block_on(download_and_install_async(
+        models_root,
+        model,
+        source,
+        config,
+        cancel,
+        cancel_notify,
+        sink,
+    ))
+}
+
+async fn download_and_install_async(
+    models_root: &Path,
+    model: &ManifestModelSpec,
+    source: ModelDownloadSource,
+    config: &DownloadConfig,
+    cancel: &Arc<AtomicBool>,
+    cancel_notify: Option<&Notify>,
     sink: &dyn DownloadProgressSink,
 ) -> Result<DownloadOutcome, AppError> {
     let total_bytes = model.total_bytes();
     let staging_dir = staging_model_dir(models_root, model.tier);
     fs::create_dir_all(&staging_dir)?;
 
-    let client = reqwest::blocking::Client::builder()
+    let client = reqwest::Client::builder()
         .connect_timeout(config.connect_timeout)
-        .timeout(None)
+        .read_timeout(config.stall_timeout)
         .build()
         .map_err(|e| AppError::internal(format!("Failed to build download HTTP client: {e}")))?;
 
@@ -119,6 +175,13 @@ fn download_and_install_sync(
 
     for candidate_source in sources {
         if cancel.load(Ordering::SeqCst) {
+            sink.on_progress(ModelDownloadProgressEvent {
+                tier: model.tier,
+                downloaded: current_staging_bytes(&staging_dir, model),
+                total: total_bytes,
+                source: candidate_source,
+                state: ModelDownloadState::Failed,
+            });
             return Err(AppError::new(
                 ErrorCode::Cancelled,
                 "Model download cancelled",
@@ -133,9 +196,26 @@ fn download_and_install_sync(
             total_bytes,
             config,
             cancel,
+            cancel_notify,
             sink,
-        ) {
+        )
+        .await
+        {
             Ok(resumed_bytes) => {
+                if cancel.load(Ordering::SeqCst) {
+                    sink.on_progress(ModelDownloadProgressEvent {
+                        tier: model.tier,
+                        downloaded: current_staging_bytes(&staging_dir, model),
+                        total: total_bytes,
+                        source: candidate_source,
+                        state: ModelDownloadState::Failed,
+                    });
+                    return Err(AppError::new(
+                        ErrorCode::Cancelled,
+                        "Model download cancelled",
+                    ));
+                }
+
                 sink.on_progress(ModelDownloadProgressEvent {
                     tier: model.tier,
                     downloaded: total_bytes,
@@ -153,6 +233,20 @@ fn download_and_install_sync(
                         state: ModelDownloadState::Failed,
                     });
                     return Err(err);
+                }
+
+                if cancel.load(Ordering::SeqCst) {
+                    sink.on_progress(ModelDownloadProgressEvent {
+                        tier: model.tier,
+                        downloaded: total_bytes,
+                        total: total_bytes,
+                        source: candidate_source,
+                        state: ModelDownloadState::Failed,
+                    });
+                    return Err(AppError::new(
+                        ErrorCode::Cancelled,
+                        "Model download cancelled",
+                    ));
                 }
 
                 // Write verified digest marker before atomic directory publish.
@@ -214,14 +308,15 @@ fn download_and_install_sync(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn try_download_from_source(
-    client: &reqwest::blocking::Client,
+async fn try_download_from_source(
+    client: &reqwest::Client,
     staging_dir: &Path,
     model: &ManifestModelSpec,
     source: ModelDownloadSource,
     total_bytes: u64,
     config: &DownloadConfig,
     cancel: &Arc<AtomicBool>,
+    cancel_notify: Option<&Notify>,
     sink: &dyn DownloadProgressSink,
 ) -> Result<u64, AppError> {
     let mut completed_prefix_bytes = 0u64;
@@ -256,8 +351,10 @@ fn try_download_from_source(
             total_bytes,
             config,
             cancel,
+            cancel_notify,
             sink,
-        )?;
+        )
+        .await?;
         total_resumed += resumed;
         completed_prefix_bytes += file_spec.size;
     }
@@ -266,8 +363,8 @@ fn try_download_from_source(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn download_single_file_with_retries(
-    client: &reqwest::blocking::Client,
+async fn download_single_file_with_retries(
+    client: &reqwest::Client,
     staging_dir: &Path,
     file_spec: &ModelFileSpec,
     url: &str,
@@ -277,6 +374,7 @@ fn download_single_file_with_retries(
     total_package_bytes: u64,
     config: &DownloadConfig,
     cancel: &Arc<AtomicBool>,
+    cancel_notify: Option<&Notify>,
     sink: &dyn DownloadProgressSink,
 ) -> Result<u64, AppError> {
     let max_attempts = config.retry_backoffs.len() + 1;
@@ -301,8 +399,11 @@ fn download_single_file_with_retries(
             total_package_bytes,
             config.stall_timeout,
             cancel,
+            cancel_notify,
             sink,
-        ) {
+        )
+        .await
+        {
             Ok((resumed, retry_after)) => {
                 let _ = retry_after;
                 return Ok(resumed);
@@ -317,7 +418,7 @@ fn download_single_file_with_retries(
                 last_err = Some(err);
                 if attempt + 1 < max_attempts {
                     let wait = retry_after.unwrap_or(config.retry_backoffs[attempt]);
-                    sleep_with_cancel(wait, cancel)?;
+                    sleep_with_cancel(wait, cancel, cancel_notify).await?;
                 }
             }
         }
@@ -332,8 +433,8 @@ fn download_single_file_with_retries(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn download_single_file_once(
-    client: &reqwest::blocking::Client,
+async fn download_single_file_once(
+    client: &reqwest::Client,
     staging_dir: &Path,
     file_spec: &ModelFileSpec,
     url: &str,
@@ -343,6 +444,7 @@ fn download_single_file_once(
     total_package_bytes: u64,
     stall_timeout: Duration,
     cancel: &Arc<AtomicBool>,
+    cancel_notify: Option<&Notify>,
     sink: &dyn DownloadProgressSink,
 ) -> Result<(u64, Option<Duration>), (AppError, Option<Duration>)> {
     let part_path = staging_dir.join(format!("{}.part", file_spec.local_name));
@@ -383,14 +485,25 @@ fn download_single_file_once(
         }
     }
 
-    let mut resp = req.send().map_err(|e| {
-        let err = if e.is_timeout() {
-            AppError::new(ErrorCode::Timeout, "Model download timed out")
-        } else {
-            AppError::new(ErrorCode::ModelDownloadFailed, "Model download HTTP error")
-        };
-        (err, None)
-    })?;
+    let mut resp = tokio::select! {
+        biased;
+        _ = wait_for_cancel(cancel, cancel_notify) => {
+            return Err((AppError::new(ErrorCode::Cancelled, "Model download cancelled"), None));
+        }
+        _ = tokio::time::sleep(stall_timeout) => {
+            return Err((AppError::new(ErrorCode::Timeout, "Model download timed out waiting for response"), None));
+        }
+        res = req.send() => {
+            res.map_err(|e| {
+                let err = if e.is_timeout() {
+                    AppError::new(ErrorCode::Timeout, "Model download timed out")
+                } else {
+                    AppError::new(ErrorCode::ModelDownloadFailed, "Model download HTTP error")
+                };
+                (err, None)
+            })?
+        }
+    };
 
     let status = resp.status();
     let retry_after = parse_retry_after(resp.headers().get(RETRY_AFTER));
@@ -488,47 +601,67 @@ fn download_single_file_once(
     };
 
     let mut written_this_file = actual_resumed_bytes;
-    let mut buf = [0u8; 32 * 1024];
-    let mut last_progress = Instant::now();
-    let mut last_data_at = Instant::now();
+    let mut last_progress: Option<Instant> = None;
+    let mut last_data_at = tokio::time::Instant::now();
 
     loop {
         if cancel.load(Ordering::SeqCst) {
             let _ = file.flush();
+            drop(file);
             return Err((
                 AppError::new(ErrorCode::Cancelled, "Model download cancelled"),
                 None,
             ));
         }
 
-        let n = resp.read(&mut buf).map_err(|e| {
-            let app_err = if e.kind() == std::io::ErrorKind::TimedOut {
-                AppError::new(ErrorCode::Timeout, "Model download stalled")
-            } else {
-                AppError::new(
-                    ErrorCode::ModelDownloadFailed,
-                    "Model stream read interrupted",
-                )
-            };
-            (app_err, None)
-        })?;
+        let stall_deadline = last_data_at + stall_timeout;
+        let chunk_opt = tokio::select! {
+            biased;
+            _ = wait_for_cancel(cancel, cancel_notify) => {
+                let _ = file.flush();
+                drop(file);
+                return Err((
+                    AppError::new(ErrorCode::Cancelled, "Model download cancelled"),
+                    None,
+                ));
+            }
+            _ = tokio::time::sleep_until(stall_deadline) => {
+                let _ = file.flush();
+                drop(file);
+                return Err((
+                    AppError::new(ErrorCode::Timeout, "Model download stalled"),
+                    None,
+                ));
+            }
+            res = resp.chunk() => {
+                res.map_err(|e| {
+                    let app_err = if e.is_timeout() {
+                        AppError::new(ErrorCode::Timeout, "Model download stalled")
+                    } else {
+                        AppError::new(
+                            ErrorCode::ModelDownloadFailed,
+                            "Model stream read interrupted",
+                        )
+                    };
+                    (app_err, None)
+                })?
+            }
+        };
 
-        if n == 0 {
+        let Some(chunk) = chunk_opt else {
             break;
+        };
+        if chunk.is_empty() {
+            continue;
         }
-        if last_data_at.elapsed() > stall_timeout {
-            return Err((
-                AppError::new(ErrorCode::Timeout, "Model download exceeded stall timeout"),
-                None,
-            ));
-        }
-        last_data_at = Instant::now();
+        last_data_at = tokio::time::Instant::now();
 
-        file.write_all(&buf[..n])
+        file.write_all(&chunk)
             .map_err(|e| (AppError::from(e), None))?;
-        written_this_file += n as u64;
+        written_this_file += chunk.len() as u64;
 
         if written_this_file > file_spec.size {
+            drop(file);
             let _ = fs::remove_file(&part_path);
             let _ = fs::remove_file(&meta_path);
             return Err((
@@ -540,7 +673,7 @@ fn download_single_file_once(
             ));
         }
 
-        if last_progress.elapsed() >= Duration::from_millis(80)
+        if last_progress.is_none_or(|t| t.elapsed() >= Duration::from_millis(80))
             || written_this_file == file_spec.size
         {
             sink.on_progress(ModelDownloadProgressEvent {
@@ -550,7 +683,7 @@ fn download_single_file_once(
                 source,
                 state: ModelDownloadState::Downloading,
             });
-            last_progress = Instant::now();
+            last_progress = Some(Instant::now());
         }
     }
 
@@ -693,19 +826,41 @@ fn parse_retry_after(header: Option<&reqwest::header::HeaderValue>) -> Option<Du
     Some(Duration::from_secs(secs.min(60)))
 }
 
-fn sleep_with_cancel(duration: Duration, cancel: &Arc<AtomicBool>) -> Result<(), AppError> {
-    let start = Instant::now();
-    while start.elapsed() < duration {
+async fn wait_for_cancel(cancel: &AtomicBool, notify: Option<&Notify>) {
+    loop {
         if cancel.load(Ordering::SeqCst) {
-            return Err(AppError::new(
-                ErrorCode::Cancelled,
-                "Model download cancelled",
-            ));
+            return;
         }
-        let remaining = duration.saturating_sub(start.elapsed());
-        std::thread::sleep(remaining.min(Duration::from_millis(50)));
+        if let Some(n) = notify {
+            tokio::select! {
+                _ = n.notified() => {},
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {},
+            }
+        } else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
-    Ok(())
+}
+
+async fn sleep_with_cancel(
+    duration: Duration,
+    cancel: &Arc<AtomicBool>,
+    cancel_notify: Option<&Notify>,
+) -> Result<(), AppError> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(AppError::new(
+            ErrorCode::Cancelled,
+            "Model download cancelled",
+        ));
+    }
+    tokio::select! {
+        biased;
+        _ = wait_for_cancel(cancel, cancel_notify) => Err(AppError::new(
+            ErrorCode::Cancelled,
+            "Model download cancelled",
+        )),
+        _ = tokio::time::sleep(duration) => Ok(()),
+    }
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {

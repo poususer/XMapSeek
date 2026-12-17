@@ -4,6 +4,8 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 
+use tokio::sync::Notify;
+
 use crate::desktop::keystore::{Keystore, OsKeyringStore};
 use crate::dto::{
     AppNotificationEvent, ModelDownloadProgressEvent, ModelDownloadSource, ModelPackageState,
@@ -13,7 +15,7 @@ use crate::dto::{
 use crate::error::{AppError, ErrorCode};
 use crate::library::watcher::EventSink;
 use crate::semantic::download::{
-    download_and_install_model, DownloadConfig, DownloadOutcome, DownloadProgressSink,
+    download_and_install_model_with_notify, DownloadConfig, DownloadOutcome, DownloadProgressSink,
 };
 use crate::semantic::manifest::{inspect_package_status, installed_model_dir, ModelManifest};
 use crate::semantic::ollama::{OllamaConfig, OllamaEmbedder};
@@ -156,6 +158,7 @@ pub struct SemanticManager {
     download_config: DownloadConfig,
     download_lock: Mutex<()>,
     download_cancel: Arc<AtomicBool>,
+    download_cancel_notify: Arc<Notify>,
     download_active: Arc<AtomicBool>,
     state: RwLock<SemanticRuntimeSnapshot>,
 }
@@ -217,6 +220,7 @@ impl SemanticManager {
             download_config,
             download_lock: Mutex::new(()),
             download_cancel: Arc::new(AtomicBool::new(false)),
+            download_cancel_notify: Arc::new(Notify::new()),
             download_active: Arc::new(AtomicBool::new(false)),
             state: RwLock::new(SemanticRuntimeSnapshot {
                 config: initial_config.clone(),
@@ -500,14 +504,47 @@ impl SemanticManager {
             SemanticProvider::Openai => {
                 let consent = config.cloud_consent.unwrap_or(false);
                 if !consent {
-                    // Revoking consent immediately disables any active OpenAI worker.
+                    let prev = self.runtime_snapshot().config;
+                    self.worker.set_embedder(None);
+                    // Allow revoking consent on an already-selected OpenAI configuration without strict rejection.
+                    if prev.provider == SemanticProvider::Openai {
+                        let revoked_cfg = SemanticConfig {
+                            provider: SemanticProvider::Openai,
+                            onnx_tier: None,
+                            base_url: config
+                                .base_url
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .or(prev.base_url),
+                            model: config
+                                .model
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .or(prev.model),
+                            cloud_consent: Some(false),
+                        };
+                        self.storage.write(|conn| {
+                            set_active_model(conn, None)?;
+                            persist_config_tx(conn, &revoked_cfg)
+                        })?;
+                        if let Ok(mut g) = self.state.write() {
+                            g.config = revoked_cfg;
+                            g.model_id = None;
+                            g.embedder = None;
+                            g.last_error = None;
+                        }
+                        return Ok(());
+                    }
                     if strict {
                         return Err(AppError::new(
                             ErrorCode::ConsentRequired,
                             "Cloud consent is required before enabling OpenAI-compatible embeddings",
                         ));
                     }
-                    self.worker.set_embedder(None);
                     return Ok(());
                 }
 
@@ -630,18 +667,19 @@ impl SemanticManager {
 
         self.download_cancel.store(false, Ordering::SeqCst);
         self.download_active.store(true, Ordering::SeqCst);
+        let _active_reset = ResetBoolOnDrop(&self.download_active);
         let model_spec = self.manifest.model_for_tier(tier)?.clone();
         let sink: &dyn DownloadProgressSink = self.sink.as_ref();
 
-        let result = download_and_install_model(
+        let result = download_and_install_model_with_notify(
             &self.models_root,
             &model_spec,
             source,
             &self.download_config,
             &self.download_cancel,
+            Some(Arc::clone(&self.download_cancel_notify)),
             sink,
         );
-        self.download_active.store(false, Ordering::SeqCst);
 
         let outcome = result?;
 
@@ -658,6 +696,7 @@ impl SemanticManager {
 
     pub fn cancel_model_download(&self) -> Result<(), AppError> {
         self.download_cancel.store(true, Ordering::SeqCst);
+        self.download_cancel_notify.notify_waiters();
         Ok(())
     }
 
@@ -753,7 +792,16 @@ impl SemanticManager {
 
     pub fn shutdown(&self) {
         self.download_cancel.store(true, Ordering::SeqCst);
+        self.download_cancel_notify.notify_waiters();
         self.worker.shutdown();
+    }
+}
+
+struct ResetBoolOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for ResetBoolOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 

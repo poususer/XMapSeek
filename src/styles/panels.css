@@ -386,6 +386,20 @@
   color: var(--dim);
   font-weight: 650;
 }
+.home__warn {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  max-width: min(560px, 100%);
+  margin-top: 6px;
+  padding: 7px 12px;
+  font-size: 12px;
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
+  border-radius: 10px;
+}
 
 /* ---------- 设置浮层 ---------- */
 
@@ -522,6 +536,15 @@
 .sem-warn svg {
   flex: none;
   margin-top: 2px;
+}
+.sem-warn--action {
+  flex-wrap: wrap;
+  align-items: center;
+  margin-bottom: 8px;
+}
+.sem-warn--action > span {
+  flex: 1;
+  min-width: 180px;
 }
 
 .tier-list {

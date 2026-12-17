@@ -1,4 +1,5 @@
 import type { Directory, IndexingStatus } from '../lib/types';
+import { scanErrorText } from '../utils/labels';
 import { Icon } from './ui/Icon';
 
 interface HomeProps {
@@ -6,6 +7,10 @@ interface HomeProps {
   directories: Directory[];
   indexing: IndexingStatus | null;
   loaded: boolean;
+  initError?: string | null;
+  onRetryInit?: () => void;
+  onRetryScan?: () => void;
+  onConfirmResumeScanning?: () => void;
   onPick: (q: string) => void;
   onClearRecent: () => void;
   onOpenSettings: () => void;
@@ -17,13 +22,18 @@ export function Home({
   directories,
   indexing,
   loaded,
+  initError,
+  onRetryInit,
+  onRetryScan,
+  onConfirmResumeScanning,
   onPick,
   onClearRecent,
   onOpenSettings,
 }: HomeProps) {
   const active = directories.filter((d) => d.enabled);
+  const offlineCount = active.filter((d) => d.state === 'offline').length;
   const files = active.reduce((sum, d) => sum + d.fileCount, 0);
-  const noDirs = loaded && active.length === 0;
+  const noDirs = loaded && active.length === 0 && !initError;
 
   return (
     <div className="home">
@@ -61,7 +71,16 @@ export function Home({
       )}
 
       <p className="home__stat">
-        {noDirs ? (
+        {initError ? (
+          <>
+            初始化读取失败：{initError}{' '}
+            {onRetryInit && (
+              <button type="button" className="linkbtn" onClick={onRetryInit}>
+                重试
+              </button>
+            )}
+          </>
+        ) : noDirs ? (
           <>
             还没有监视任何目录，
             <button type="button" className="linkbtn" onClick={onOpenSettings}>
@@ -77,6 +96,37 @@ export function Home({
           '正在准备…'
         )}
       </p>
+
+      {indexing?.pausedReason && (
+        <div className="home__warn" role="status">
+          <Icon name="alert" size={13} />
+          <span>数据库异常恢复后屏蔽规则待确认，已暂停自动扫描</span>
+          {onConfirmResumeScanning && (
+            <button
+              type="button"
+              className="btn btn--sm btn--primary"
+              onClick={onConfirmResumeScanning}
+            >
+              确认恢复扫描
+            </button>
+          )}
+          <button type="button" className="linkbtn" onClick={onOpenSettings}>
+            目录与屏蔽
+          </button>
+        </div>
+      )}
+
+      {!indexing?.pausedReason && (offlineCount > 0 || indexing?.lastError) && (
+        <div className="home__warn" role="status">
+          <Icon name="alert" size={13} />
+          <span>{scanErrorText(offlineCount > 0 ? 'OFFLINE' : indexing?.lastError)}</span>
+          {onRetryScan && (
+            <button type="button" className="linkbtn" onClick={onRetryScan}>
+              重试扫描
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 }

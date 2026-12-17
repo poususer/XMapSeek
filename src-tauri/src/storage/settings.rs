@@ -5,6 +5,26 @@ use crate::error::AppError;
 
 const KEY_SHORTCUT: &str = "shortcut";
 const KEY_LOCATE_ENABLED: &str = "locate_enabled";
+pub const KEY_SCANNING_PAUSED_REASON: &str = "scanning_paused_reason";
+
+pub fn get_scanning_paused_reason(conn: &Connection) -> Result<Option<String>, AppError> {
+    Ok(get_setting(conn, KEY_SCANNING_PAUSED_REASON)?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty()))
+}
+
+pub fn set_scanning_paused_reason(conn: &Connection, reason: Option<&str>) -> Result<(), AppError> {
+    match reason.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(r) => set_setting(conn, KEY_SCANNING_PAUSED_REASON, r),
+        None => {
+            conn.execute(
+                "DELETE FROM settings WHERE key = ?1",
+                params![KEY_SCANNING_PAUSED_REASON],
+            )?;
+            Ok(())
+        }
+    }
+}
 
 pub fn get_settings(conn: &Connection) -> Result<Settings, AppError> {
     let defaults = Settings::default();

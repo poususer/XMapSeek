@@ -8,7 +8,7 @@ use std::thread;
 use std::time::Duration;
 
 use fixtures::{temp_workspace, write_xmind_file, FixtureTopic};
-use xmapseek_lib::desktop::keystore::MemoryKeystore;
+use xmapseek_lib::desktop::keystore::{Keystore, MemoryKeystore};
 use xmapseek_lib::dto::{
     ModelDownloadSource, ModelPackageState, ModelTier, SemanticConfig, SemanticProvider,
 };
@@ -461,6 +461,134 @@ fn gate_g6_model_resume_validation_identity_isolation_and_privacy_zero_outbound(
     assert_eq!(openai_hits.load(Ordering::SeqCst), 0);
 
     mgr.shutdown();
+    stop.store(true, Ordering::SeqCst);
+    handle.join().unwrap();
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn revoking_openai_cloud_consent_stops_active_worker_and_zeroes_outbound() {
+    let ws = temp_workspace("xms_g6_revoke");
+    let models_root = ws.join("models");
+    let map_dir = ws.join("maps");
+    write_xmind_file(
+        &map_dir.join("doc1.xmind"),
+        &[(
+            "s1",
+            "Main",
+            FixtureTopic::with_children(
+                "root",
+                "Root",
+                "",
+                vec![],
+                vec![
+                    FixtureTopic::simple("a", "TopicAlpha"),
+                    FixtureTopic::simple("b", "TopicBeta"),
+                    FixtureTopic::simple("c", "TopicGamma"),
+                ],
+            ),
+        )],
+    );
+
+    let (base_url, openai_hits, stop, handle) = spawn_g6_server(vec![], valid_tokenizer_bytes());
+    let storage = Storage::open(&ws.join("revoke.db")).unwrap();
+    let dir = storage
+        .write(|conn| Ok(add_directory_checked(conn, map_dir.to_str().unwrap(), None)?.0))
+        .unwrap();
+    scan_directory(&storage, dir.id, &ScannerConfig::default(), None).unwrap();
+
+    let ks = Arc::new(MemoryKeystore::new());
+    ks.set_api_key("sk-revoke-regression-test").unwrap();
+
+    let worker_cfg = WorkerConfig {
+        batch_size: 1,
+        idle_poll_interval: Duration::from_millis(20),
+        ..Default::default()
+    };
+    let dl_cfg = DownloadConfig {
+        skip_ort_trial_load_for_unit_test: true,
+        ..Default::default()
+    };
+
+    let mgr = SemanticManager::with_dependencies(
+        storage.clone(),
+        models_root.clone(),
+        ModelManifest::load_embedded().unwrap(),
+        ks.clone(),
+        Arc::new(NoopManagerSink),
+        worker_cfg.clone(),
+        dl_cfg.clone(),
+    )
+    .unwrap();
+
+    let active = mgr
+        .configure(SemanticConfig {
+            provider: SemanticProvider::Openai,
+            onnx_tier: None,
+            base_url: Some(format!("{base_url}/v1")),
+            model: Some("text-embedding-3-small".into()),
+            cloud_consent: Some(true),
+        })
+        .unwrap();
+    assert!(active.ready);
+
+    // Wait until the background OpenAI worker actively sends at least one outbound request.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while openai_hits.load(Ordering::SeqCst) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "OpenAI worker did not start outbound requests in time"
+        );
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    // Revoking cloud consent must succeed (not blocked by strict validation) and immediately stop worker.
+    let revoked = mgr
+        .configure(SemanticConfig {
+            provider: SemanticProvider::Openai,
+            onnx_tier: None,
+            base_url: Some(format!("{base_url}/v1")),
+            model: Some("text-embedding-3-small".into()),
+            cloud_consent: Some(false),
+        })
+        .unwrap();
+    assert!(!revoked.ready);
+    assert_eq!(revoked.config.provider, SemanticProvider::Openai);
+    assert_eq!(revoked.config.cloud_consent, Some(false));
+    assert!(revoked.model_id.is_none());
+
+    // Wait briefly for any pre-revocation socket write to settle, then verify ZERO new outbound requests.
+    thread::sleep(Duration::from_millis(40));
+    let hits_at_revoke = openai_hits.load(Ordering::SeqCst);
+
+    write_xmind_file(
+        &map_dir.join("doc2.xmind"),
+        &[("s1", "Main", FixtureTopic::simple("d", "TopicDelta"))],
+    );
+    scan_directory(&storage, dir.id, &ScannerConfig::default(), None).unwrap();
+    mgr.notify_library_changed();
+    thread::sleep(Duration::from_millis(150));
+    assert_eq!(openai_hits.load(Ordering::SeqCst), hits_at_revoke);
+    mgr.shutdown();
+
+    // Persisted revocation survives restart without restarting outbound traffic.
+    let mgr_restarted = SemanticManager::with_dependencies(
+        storage,
+        models_root,
+        ModelManifest::load_embedded().unwrap(),
+        ks,
+        Arc::new(NoopManagerSink),
+        worker_cfg,
+        dl_cfg,
+    )
+    .unwrap();
+    let restarted_status = mgr_restarted.get_status().unwrap();
+    assert!(!restarted_status.ready);
+    assert_eq!(restarted_status.config.cloud_consent, Some(false));
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(openai_hits.load(Ordering::SeqCst), hits_at_revoke);
+
+    mgr_restarted.shutdown();
     stop.store(true, Ordering::SeqCst);
     handle.join().unwrap();
     let _ = std::fs::remove_dir_all(&ws);

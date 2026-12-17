@@ -12,9 +12,11 @@ export interface TreeState {
 /** 选中命中项后加载其局部枝杈；带缓存，上下切换时秒出 */
 export function useBranchTree(hit: Hit | null, revision: number): TreeState {
   const cache = useRef(new Map<string, LocalTree>());
+  const epochRef = useRef(0);
   const [state, setState] = useState<TreeState>({ tree: null, loading: false, error: null });
 
   useEffect(() => {
+    epochRef.current += 1;
     cache.current.clear();
   }, [revision]);
 
@@ -33,16 +35,20 @@ export function useBranchTree(hit: Hit | null, revision: number): TreeState {
       return;
     }
     let alive = true;
+    const reqEpoch = epochRef.current;
     setState({ tree: null, loading: true, error: null });
     const timer = window.setTimeout(() => {
       ipc
         .getLocalTree(fileId, topicId, 6)
         .then((tree) => {
+          if (epochRef.current !== reqEpoch) return;
           cache.current.set(key, tree);
           if (alive) setState({ tree, loading: false, error: null });
         })
         .catch((err: unknown) => {
-          if (alive) setState({ tree: null, loading: false, error: errorText(err) });
+          if (alive && epochRef.current === reqEpoch) {
+            setState({ tree: null, loading: false, error: errorText(err) });
+          }
         });
     }, 60);
     return () => {

@@ -37,12 +37,14 @@ export function useWorkspace(notify: (tone: ToastTone, text: string) => void) {
   const [downloadProgress, setDownloadProgress] = useState<ModelDownloadProgressEvent | null>(null);
   const [downloadingTier, setDownloadingTier] = useState<ModelTier | null>(null);
   const [loaded, setLoaded] = useState(false);
+  const [initError, setInitError] = useState<string | null>(null);
   /** 数据发生变化（文件增删改 / 屏蔽变更 / 索引完成）时自增，用来触发重新检索 */
   const [revision, setRevision] = useState(0);
 
   const notifyRef = useRef(notify);
   notifyRef.current = notify;
   const cancelRequestedRef = useRef(false);
+  const shownStartupNoticesRef = useRef(new Set<string>());
 
   const refreshDirs = useCallback(async () => {
     const [dirs, caps, exs] = await Promise.all([
@@ -55,40 +57,65 @@ export function useWorkspace(notify: (tone: ToastTone, text: string) => void) {
     setExclusions(exs);
   }, []);
 
+  const surfaceStartupNotices = useCallback((idx: IndexingStatus) => {
+    if (!idx.startupNotices || idx.startupNotices.length === 0) return;
+    for (const notice of idx.startupNotices) {
+      const key = `${notice.code}:${notice.level}`;
+      if (shownStartupNoticesRef.current.has(key)) continue;
+      shownStartupNoticesRef.current.add(key);
+      const tone: ToastTone =
+        notice.level === 'info' ? 'ok' : notice.level === 'warn' ? 'warn' : 'error';
+      notifyRef.current(tone, notificationText(notice.code));
+    }
+  }, []);
+
   const refreshStatus = useCallback(async () => {
     const [idx, sem] = await Promise.all([ipc.getIndexingStatus(), ipc.getSemanticStatus()]);
     setIndexing(idx);
     setSemantic(sem);
-  }, []);
+    surfaceStartupNotices(idx);
+  }, [surfaceStartupNotices]);
 
-  // 启动版本握手与初始数据拉取
-  useEffect(() => {
-    let alive = true;
-    (async () => {
+  const loadInitial = useCallback(
+    async (isAlive: () => boolean) => {
       try {
+        setInitError(null);
         const info = await ipc.getAppInfo();
         assertIpcMajorCompatible(info);
-        if (!alive) return;
+        if (!isAlive()) return;
         setAppInfo(info);
         const [s] = await Promise.all([ipc.getSettings(), refreshDirs(), refreshStatus()]);
-        if (!alive) return;
+        if (!isAlive()) return;
         setSettings(s);
         setLoaded(true);
       } catch (err: unknown) {
-        if (!alive) return;
+        if (!isAlive()) return;
         if (isAppError(err) && err.code === 'VERSION_MISMATCH') {
           setVersionError(errorText(err));
           setLoaded(true);
           return;
         }
+        const msg = errorText(err);
+        setInitError(msg);
         setLoaded(true);
-        notifyRef.current('error', errorText(err));
+        notifyRef.current('error', msg);
       }
-    })();
+    },
+    [refreshDirs, refreshStatus],
+  );
+
+  // 启动版本握手与初始数据拉取
+  useEffect(() => {
+    let alive = true;
+    void loadInitial(() => alive);
     return () => {
       alive = false;
     };
-  }, [refreshDirs, refreshStatus]);
+  }, [loadInitial]);
+
+  const retryInit = useCallback(async () => {
+    await loadInitial(() => true);
+  }, [loadInitial]);
 
   // 订阅全部 5 条实时后端事件
   useEffect(() => {
@@ -164,6 +191,16 @@ export function useWorkspace(notify: (tone: ToastTone, text: string) => void) {
       subscribeIpcEvent('app-notification', (e) => {
         const tone: ToastTone = e.level === 'info' ? 'ok' : e.level === 'warn' ? 'warn' : 'error';
         notifyRef.current(tone, notificationText(e.code));
+        if (
+          e.code === 'OFFLINE' ||
+          e.code === 'IO_ERROR' ||
+          e.code === 'DISK_FULL' ||
+          e.code === 'SCANNING_PAUSED' ||
+          e.code === 'DB_RECOVERED'
+        ) {
+          void refreshDirs().catch(() => undefined);
+          void refreshStatus().catch(() => undefined);
+        }
       }),
     );
 
@@ -220,10 +257,33 @@ export function useWorkspace(notify: (tone: ToastTone, text: string) => void) {
   const rescanDirectory = useCallback(
     async (dirId: Id) => {
       const ok = await run(() => ipc.rescanDirectory(dirId));
-      if (ok) notifyRef.current('ok', '已开始重新扫描目录');
+      if (ok) {
+        notifyRef.current('ok', '已开始重新扫描目录');
+        await refreshDirs().catch(() => undefined);
+        await refreshStatus().catch(() => undefined);
+      }
     },
-    [run],
+    [refreshDirs, refreshStatus, run],
   );
+
+  const retryScan = useCallback(async () => {
+    const ok = await run(() => ipc.rescanDirectory(0));
+    if (ok) {
+      notifyRef.current('ok', '已开始重新扫描目录');
+      await refreshDirs().catch(() => undefined);
+      await refreshStatus().catch(() => undefined);
+    }
+  }, [refreshDirs, refreshStatus, run]);
+
+  const confirmResumeScanning = useCallback(async () => {
+    const ok = await run(() => ipc.rescanDirectory(0));
+    if (ok) {
+      await refreshDirs().catch(() => undefined);
+      await refreshStatus().catch(() => undefined);
+      setRevision((r) => r + 1);
+      notifyRef.current('ok', '已确认恢复扫描');
+    }
+  }, [refreshDirs, refreshStatus, run]);
 
   const removeDirectory = useCallback(
     async (dirId: Id) => {
@@ -293,11 +353,18 @@ export function useWorkspace(notify: (tone: ToastTone, text: string) => void) {
       const next = await ipc.configureSemantic(config);
       setSemantic(next);
       setRevision((r) => r + 1);
+      if (config.provider === 'openai' && config.cloudConsent === false) {
+        notifyRef.current('ok', '已撤销云端发送授权，已停止向云端发送数据');
+      }
       return next;
     } catch (err) {
       notifyRef.current('error', errorText(err));
       return null;
     }
+  }, []);
+
+  const notifyWarn = useCallback((text: string) => {
+    notifyRef.current('warn', text);
   }, []);
 
   const setApiKey = useCallback(
@@ -368,6 +435,8 @@ export function useWorkspace(notify: (tone: ToastTone, text: string) => void) {
 
   return {
     loaded,
+    initError,
+    retryInit,
     appInfo,
     versionError,
     settings,
@@ -383,12 +452,15 @@ export function useWorkspace(notify: (tone: ToastTone, text: string) => void) {
     setLocateEnabled,
     toggleDirectory,
     rescanDirectory,
+    retryScan,
+    confirmResumeScanning,
     removeDirectory,
     addDirectory,
     pickAndAddDirectory,
     addExclusion,
     removeExclusion,
     configureSemantic,
+    notifyWarn,
     setApiKey,
     clearApiKey,
     downloadModel,

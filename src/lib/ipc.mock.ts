@@ -381,6 +381,23 @@ export function createMockIpc(): IpcClient {
     },
 
     async rescanDirectory(dirId: Id): Promise<void> {
+      if (dirId === 0) {
+        const enabledDirs = directories.filter((d) => d.enabled);
+        const total = enabledDirs.reduce((acc, d) => acc + d.fileCount, 0);
+        emitMockEvent('indexing-progress', {
+          state: 'scanning',
+          current: 0,
+          total,
+          currentFile: null,
+        });
+        emitMockEvent('indexing-progress', {
+          state: 'idle',
+          current: total,
+          total,
+          currentFile: null,
+        });
+        return;
+      }
       const target = directories.find((d) => d.id === dirId);
       if (!target) {
         throw makeError('NOT_FOUND', 'Directory not found');
@@ -391,6 +408,20 @@ export function createMockIpc(): IpcClient {
         total: target.fileCount,
         currentFile: null,
       });
+      if (target.state === 'offline') {
+        emitMockEvent('indexing-progress', {
+          state: 'idle',
+          current: 0,
+          total: 0,
+          currentFile: null,
+        });
+        emitMockEvent('app-notification', {
+          level: 'warn',
+          code: 'OFFLINE',
+          message: 'Managed directory is offline or unreachable',
+        });
+        return;
+      }
       emitMockEvent('indexing-progress', {
         state: 'idle',
         current: target.fileCount,
@@ -711,6 +742,15 @@ export function createMockIpc(): IpcClient {
 
     async configureSemantic(config: SemanticConfig): Promise<SemanticStatus> {
       if (config.provider === 'openai' && config.cloudConsent !== true) {
+        if (semanticConfig.provider === 'openai') {
+          semanticConfig = {
+            provider: 'openai',
+            baseUrl: config.baseUrl?.trim() || semanticConfig.baseUrl,
+            model: config.model?.trim() || semanticConfig.model,
+            cloudConsent: false,
+          };
+          return buildSemanticStatus();
+        }
         throw makeError('CONSENT_REQUIRED', 'Cloud consent is required for OpenAI provider');
       }
       semanticConfig = { ...config };

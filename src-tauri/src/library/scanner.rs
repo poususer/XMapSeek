@@ -41,11 +41,19 @@ pub struct ScanReport {
     pub dir_id: Id,
     pub offline: bool,
     pub walk_complete: bool,
+    pub walk_errors: u64,
+    pub last_error: Option<String>,
     pub added: u64,
     pub removed: u64,
     pub modified: u64,
     pub skipped: u64,
     pub failed: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum WalkItem {
+    File(PathBuf),
+    Error { depth: usize, reason: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,14 +199,72 @@ pub fn scan_directory(
         .ok_or_else(|| AppError::not_found("Directory not found"))?;
     let root = PathBuf::from(&dir.path);
 
+    let items = WalkDir::new(&root)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(|entry_res| match entry_res {
+            Ok(entry) => {
+                if entry.file_type().is_symlink() {
+                    return None;
+                }
+                if let Ok(meta) = fs::symlink_metadata(entry.path()) {
+                    if is_reparse_point(&meta) {
+                        return None;
+                    }
+                }
+                if entry.file_type().is_file() && is_xmind_file(entry.path()) {
+                    Some(WalkItem::File(entry.into_path()))
+                } else {
+                    None
+                }
+            }
+            Err(err) => Some(WalkItem::Error {
+                depth: err.depth(),
+                reason: err.to_string(),
+            }),
+        });
+
+    scan_directory_with_items(storage, dir_id, config, progress_cb, items)
+}
+
+/// Core incremental directory scanner accepting an explicit walk-item stream (also used for deterministic error tests).
+pub fn scan_directory_with_items<I>(
+    storage: &Storage,
+    dir_id: Id,
+    config: &ScannerConfig,
+    progress_cb: Option<&dyn Fn(IndexingProgressEvent)>,
+    items: I,
+) -> Result<ScanReport, AppError>
+where
+    I: IntoIterator<Item = WalkItem>,
+{
+    let emit_idle = |current: u64, total: u64| {
+        if let Some(cb) = progress_cb {
+            cb(IndexingProgressEvent {
+                state: IndexingState::Idle,
+                current,
+                total,
+                current_file: None,
+            });
+        }
+    };
+
+    let dir = storage
+        .read(|conn| get_directory(conn, dir_id))?
+        .ok_or_else(|| AppError::not_found("Directory not found"))?;
+    let root = PathBuf::from(&dir.path);
+
     if !dir_is_reachable(&root) {
         storage.write(|conn| {
             set_directory_state(conn, dir_id, DirectoryState::Offline)?;
             Ok(())
         })?;
+        emit_idle(0, 0);
         return Ok(ScanReport {
             dir_id,
             offline: true,
+            walk_complete: false,
+            last_error: Some("OFFLINE".to_string()),
             ..Default::default()
         });
     }
@@ -217,43 +283,83 @@ pub fn scan_directory(
         });
     }
 
+    let res = scan_reachable_dir_body(storage, dir_id, &root, config, progress_cb, items);
+    if res.is_err() {
+        let fallback_state = if dir_is_reachable(&root) {
+            DirectoryState::Watching
+        } else {
+            DirectoryState::Offline
+        };
+        let _ = storage.write(|conn| {
+            set_directory_state(conn, dir_id, fallback_state)?;
+            Ok(())
+        });
+        emit_idle(0, 0);
+    }
+    res
+}
+
+fn scan_reachable_dir_body<I>(
+    storage: &Storage,
+    dir_id: Id,
+    root: &Path,
+    config: &ScannerConfig,
+    progress_cb: Option<&dyn Fn(IndexingProgressEvent)>,
+    items: I,
+) -> Result<ScanReport, AppError>
+where
+    I: IntoIterator<Item = WalkItem>,
+{
+    let emit_idle = |current: u64, total: u64| {
+        if let Some(cb) = progress_cb {
+            cb(IndexingProgressEvent {
+                state: IndexingState::Idle,
+                current,
+                total,
+                current_file: None,
+            });
+        }
+    };
+
     let mut discovered: Vec<PathBuf> = Vec::new();
     let mut walk_complete = true;
+    let mut walk_errors = 0u64;
+    let mut root_unreachable = false;
 
-    for entry_res in WalkDir::new(&root).follow_links(false) {
-        match entry_res {
-            Ok(entry) => {
-                if entry.file_type().is_symlink() {
-                    continue;
-                }
-                if let Ok(meta) = fs::symlink_metadata(entry.path()) {
-                    if is_reparse_point(&meta) {
-                        continue;
-                    }
-                }
-                if entry.file_type().is_file() && is_xmind_file(entry.path()) {
-                    discovered.push(entry.into_path());
-                }
-            }
-            Err(err) => {
-                // If root itself disappeared during the walk, abort safely without deleting DB rows.
-                if !dir_is_reachable(&root) || err.depth() == 0 {
-                    walk_complete = false;
+    for item in items {
+        match item {
+            WalkItem::File(path) => discovered.push(path),
+            WalkItem::Error { depth, reason: _ } => {
+                // Any directory/file walk error invalidates completeness so vanished-file cleanup cannot run.
+                walk_complete = false;
+                walk_errors += 1;
+                tracing::warn!(
+                    stage = "scan_walk",
+                    dir_id = dir_id,
+                    depth = depth,
+                    walk_errors = walk_errors,
+                    "directory walk encountered an error; marking walk incomplete"
+                );
+                if !dir_is_reachable(root) || depth == 0 {
+                    root_unreachable = true;
                     break;
                 }
             }
         }
     }
 
-    if !walk_complete {
+    if root_unreachable {
         storage.write(|conn| {
             set_directory_state(conn, dir_id, DirectoryState::Offline)?;
             Ok(())
         })?;
+        emit_idle(0, 0);
         return Ok(ScanReport {
             dir_id,
             offline: true,
             walk_complete: false,
+            walk_errors,
+            last_error: Some("OFFLINE".to_string()),
             ..Default::default()
         });
     }
@@ -263,13 +369,19 @@ pub fn scan_directory(
     let mut report = ScanReport {
         dir_id,
         offline: false,
-        walk_complete: true,
+        walk_complete,
+        walk_errors,
+        last_error: if !walk_complete {
+            Some("IO_ERROR".to_string())
+        } else {
+            None
+        },
         ..Default::default()
     };
     let mut seen_rel_keys = HashSet::with_capacity(discovered.len());
 
     for (idx, path) in discovered.iter().enumerate() {
-        if let Some((_, rel_key, _, file_name, _)) = compute_rel_parts(&root, path) {
+        if let Some((_, rel_key, _, file_name, _)) = compute_rel_parts(root, path) {
             seen_rel_keys.insert(rel_key);
             if let Some(cb) = progress_cb {
                 cb(IndexingProgressEvent {
@@ -281,7 +393,7 @@ pub fn scan_directory(
             }
         }
 
-        match index_file_path(storage, dir_id, &root, path, config) {
+        match index_file_path(storage, dir_id, root, path, config) {
             Ok(SingleFileOutcome::Added) => report.added += 1,
             Ok(SingleFileOutcome::Modified) => report.modified += 1,
             Ok(SingleFileOutcome::Unchanged) => report.skipped += 1,
@@ -297,14 +409,23 @@ pub fn scan_directory(
     }
 
     // Only delete vanished DB records after a complete, reachable directory walk.
-    let existing_files = storage.read(|conn| list_files_by_dir(conn, dir_id))?;
-    for existing in existing_files {
-        if !seen_rel_keys.contains(&existing.rel_key) {
-            let deleted = storage.write(|conn| delete_file(conn, existing.id))?;
-            if deleted {
-                report.removed += 1;
+    if walk_complete {
+        let existing_files = storage.read(|conn| list_files_by_dir(conn, dir_id))?;
+        for existing in existing_files {
+            if !seen_rel_keys.contains(&existing.rel_key) {
+                let deleted = storage.write(|conn| delete_file(conn, existing.id))?;
+                if deleted {
+                    report.removed += 1;
+                }
             }
         }
+    } else {
+        tracing::warn!(
+            stage = "scan_cleanup",
+            dir_id = dir_id,
+            walk_errors = walk_errors,
+            "skipped vanished-file deletion because directory walk was incomplete"
+        );
     }
 
     storage.write(|conn| {
@@ -312,14 +433,7 @@ pub fn scan_directory(
         Ok(())
     })?;
 
-    if let Some(cb) = progress_cb {
-        cb(IndexingProgressEvent {
-            state: IndexingState::Idle,
-            current: total,
-            total,
-            current_file: None,
-        });
-    }
+    emit_idle(total, total);
 
     Ok(report)
 }
