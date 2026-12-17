@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
-import { ipc } from '../lib/ipc';
-import type { DegradedReason, Hit, PathFilter, SearchMode } from '../lib/types';
+import { useEffect, useRef, useState } from 'react';
+import { ipc, isAppError } from '../lib/ipc';
+import type { DegradedReason, Hit, PathFilter, SearchCoverage, SearchMode } from '../lib/types';
 import { errorText } from '../utils/labels';
 
 export interface SearchState {
@@ -9,6 +9,7 @@ export interface SearchState {
   hits: Hit[];
   total: number;
   tookMs: number;
+  coverage: SearchCoverage | null;
   degraded: DegradedReason | null;
   loading: boolean;
   error: string | null;
@@ -19,6 +20,7 @@ const EMPTY: SearchState = {
   hits: [],
   total: 0,
   tookMs: 0,
+  coverage: null,
   degraded: null,
   loading: false,
   error: null,
@@ -26,7 +28,7 @@ const EMPTY: SearchState = {
 
 const DEBOUNCE_MS = 80;
 
-/** 边敲边搜：防抖 + 丢弃过期响应，旧结果在新结果到达前保留，避免闪烁 */
+/** 边敲边搜：防抖 + 单调 requestId 丢弃/取消过期响应，旧结果在新结果到达前保留 */
 export function useSearch(
   query: string,
   filters: PathFilter[],
@@ -34,6 +36,7 @@ export function useSearch(
   revision: number,
 ): SearchState {
   const [state, setState] = useState<SearchState>(EMPTY);
+  const reqSeqRef = useRef(0);
   const filterKey = JSON.stringify(filters);
 
   useEffect(() => {
@@ -45,11 +48,13 @@ export function useSearch(
     let alive = true;
     setState((prev) => ({ ...prev, loading: true, error: null }));
     const timer = window.setTimeout(() => {
+      const requestId = `q-${++reqSeqRef.current}`;
       ipc
         .search({
           query: q,
           mode,
           limit: 40,
+          requestId,
           ...(filters.length > 0 ? { pathFilters: filters } : {}),
         })
         .then((res) => {
@@ -59,6 +64,7 @@ export function useSearch(
             hits: res.hits,
             total: res.total,
             tookMs: res.tookMs,
+            coverage: res.coverage,
             degraded:
               res.degraded && res.degraded.reason !== 'semanticOff' ? res.degraded.reason : null,
             loading: false,
@@ -67,6 +73,9 @@ export function useSearch(
         })
         .catch((err: unknown) => {
           if (!alive) return;
+          if (isAppError(err) && err.code === 'CANCELLED') {
+            return;
+          }
           setState({ ...EMPTY, forQuery: q, error: errorText(err) });
         });
     }, DEBOUNCE_MS);

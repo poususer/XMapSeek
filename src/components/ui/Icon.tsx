@@ -14,7 +14,13 @@ export type IconName =
   | 'alert'
   | 'branch'
   | 'plus'
-  | 'clock';
+  | 'clock'
+  | 'outline'
+  | 'shield'
+  | 'undo'
+  | 'download'
+  | 'plug'
+  | 'key';
 
 const PATHS: Record<IconName, ReactNode> = {
   search: (
@@ -81,6 +87,41 @@ const PATHS: Record<IconName, ReactNode> = {
     <>
       <circle cx="12" cy="12" r="8" />
       <path d="M12 7.5V12l3 2" />
+    </>
+  ),
+  outline: (
+    <>
+      <path d="M5 6.5h14M9 12h10M9 17.5h10" />
+      <circle cx="5.5" cy="12" r="1" fill="currentColor" stroke="none" />
+      <circle cx="5.5" cy="17.5" r="1" fill="currentColor" stroke="none" />
+    </>
+  ),
+  shield: (
+    <>
+      <path d="M12 3.8 18.5 6.4v5.2c0 4.3-2.8 7.5-6.5 8.6-3.7-1.1-6.5-4.3-6.5-8.6V6.4L12 3.8Z" />
+      <path d="M9.5 12h5" />
+    </>
+  ),
+  undo: (
+    <>
+      <path d="M8 8H4.5v3.5" />
+      <path d="M5 8a7.5 7.5 0 1 1-1 7.2" />
+    </>
+  ),
+  download: (
+    <>
+      <path d="M12 4.5v10.5M8 11.5l4 4 4-4M5.5 19h13" />
+    </>
+  ),
+  plug: (
+    <>
+      <path d="M9 5v4M15 5v4M7.5 9h9v2.5a4.5 4.5 0 0 1-9 0V9ZM12 16v3.5" />
+    </>
+  ),
+  key: (
+    <>
+      <circle cx="8.5" cy="12" r="3.5" />
+      <path d="M12 12h7.5M16.5 12v2.8M19 12v2" />
     </>
   ),
 };

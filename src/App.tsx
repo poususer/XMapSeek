@@ -1,46 +1,62 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ActionBar } from './components/ActionBar';
-import { BranchPreview } from './components/BranchPreview';
+import { BranchPreview, type PreviewMode } from './components/BranchPreview';
 import { Home, NoResult } from './components/Home';
 import { ResultList } from './components/ResultList';
 import { capsuleKey, ScopeChips } from './components/ScopeChips';
 import { SearchBar } from './components/SearchBar';
 import { SettingsPopover } from './components/SettingsPopover';
 import { Toast } from './components/Toast';
+import { Icon } from './components/ui/Icon';
 import { useBranchTree } from './hooks/useBranchTree';
+import { useOutline } from './hooks/useOutline';
 import { usePrefs } from './hooks/usePrefs';
 import { useSearch } from './hooks/useSearch';
 import { useToast } from './hooks/useToast';
 import { useWorkspace } from './hooks/useWorkspace';
 import { ipc } from './lib/ipc';
-import type { Hit, PathFilter } from './lib/types';
+import type { Capsule, Hit, Id, PathFilter, SearchMode } from './lib/types';
 import { describeLocate, errorText } from './utils/labels';
 import { hideWindow, onWindowShown } from './utils/tauriWindow';
 
 export function App() {
   const { toast, show } = useToast();
-  const ws = useWorkspace(useCallback((text: string) => show('error', text), [show]));
+  const ws = useWorkspace(show);
   const { prefs, setAutoHide, pushRecent, clearRecent } = usePrefs();
 
   const [query, setQuery] = useState('');
+  const [searchMode, setSearchMode] = useState<SearchMode>('hybrid');
   const [scope, setScope] = useState<string[]>([]);
   const [selected, setSelected] = useState(0);
+  const [previewMode, setPreviewMode] = useState<PreviewMode>('local');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [busy, setBusy] = useState<'open' | 'copy' | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const settingsOpenRef = useRef(settingsOpen);
+  settingsOpenRef.current = settingsOpen;
 
   const filters = useMemo<PathFilter[]>(
     () =>
       ws.capsules
-        .filter((c) => scope.includes(capsuleKey(c)))
+        .filter((c) => !c.excluded && scope.includes(capsuleKey(c)))
         .map((c) => ({ dirId: c.dirId, subdir: c.subdir })),
     [ws.capsules, scope],
   );
-  const mode = ws.semantic?.ready ? 'hybrid' : 'lexical';
-  const search = useSearch(query, filters, mode, ws.revision);
+
+  // 清除已失效的范围选中
+  useEffect(() => {
+    const valid = new Set(ws.capsules.filter((c) => !c.excluded).map((c) => capsuleKey(c)));
+    setScope((prev) => {
+      const next = prev.filter((k) => valid.has(k));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [ws.capsules]);
+
+  const search = useSearch(query, filters, searchMode, ws.revision);
   const hits = search.hits;
   const hit: Hit | null = hits[selected] ?? null;
   const branch = useBranchTree(hit, ws.revision);
+  const outline = useOutline(hit?.fileId ?? null, previewMode === 'outline', ws.revision);
 
   const trimmed = query.trim();
   const hasQuery = trimmed.length > 0;
@@ -57,6 +73,7 @@ export function App() {
   useEffect(
     () =>
       onWindowShown(() => {
+        if (settingsOpenRef.current) return;
         inputRef.current?.focus();
         inputRef.current?.select();
       }),
@@ -131,7 +148,12 @@ export function App() {
       }
       if (settingsOpen) return;
 
-      if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'PageDown' || e.key === 'PageUp') {
+      if (
+        e.key === 'ArrowDown' ||
+        e.key === 'ArrowUp' ||
+        e.key === 'PageDown' ||
+        e.key === 'PageUp'
+      ) {
         if (hits.length === 0) return;
         e.preventDefault();
         const step = e.key.startsWith('Page') ? 5 : 1;
@@ -173,11 +195,54 @@ export function App() {
     inputRef.current?.focus();
   }, []);
 
+  const excludeCapsule = useCallback(
+    (c: Capsule) => {
+      if (!c.subdir) return;
+      void ws.addExclusion(c.dirId, 'dir', c.subdir, c.displayName);
+    },
+    [ws],
+  );
+
+  const excludeFile = useCallback(
+    (h: Hit) => {
+      void ws.addExclusion(h.dirId, 'file', h.relPath, h.fileName.replace(/\.xmind$/i, ''));
+    },
+    [ws],
+  );
+
+  const excludeSubdir = useCallback(
+    (dirId: Id, subdir: string) => {
+      void ws.addExclusion(dirId, 'dir', subdir, subdir);
+    },
+    [ws],
+  );
+
+  if (ws.versionError) {
+    return (
+      <main className="shell" data-testid="xmapseek-shell">
+        <div className="home home--none">
+          <div className="home__mark home__mark--dim" aria-hidden="true">
+            <i />
+            <i />
+            <i />
+          </div>
+          <h1 className="home__title home__title--sm">
+            <Icon name="alert" size={18} /> 协议版本不兼容
+          </h1>
+          <p className="home__sub">{ws.versionError}</p>
+        </div>
+      </main>
+    );
+  }
+
   return (
     <main className="shell" data-testid="xmapseek-shell">
       <SearchBar
         value={query}
         onChange={setQuery}
+        mode={searchMode}
+        onModeChange={setSearchMode}
+        semanticReady={ws.semantic?.ready ?? false}
         inputRef={inputRef}
         busy={search.loading}
         indexing={ws.indexing}
@@ -187,9 +252,12 @@ export function App() {
       <ScopeChips
         capsules={ws.capsules}
         directories={ws.directories}
+        exclusions={ws.exclusions}
         active={scope}
         onToggle={toggleScope}
         onClear={clearScope}
+        onExcludeCapsule={excludeCapsule}
+        onRestoreExclusion={(id) => void ws.removeExclusion(id)}
       />
 
       <div className="body">
@@ -202,8 +270,16 @@ export function App() {
               stale={search.loading}
               onSelect={setSelected}
               onOpen={(i) => void openHit(hits[i] ?? null)}
+              onExcludeFile={excludeFile}
+              onExcludeSubdir={excludeSubdir}
             />
-            <BranchPreview hit={hit} state={branch} />
+            <BranchPreview
+              hit={hit}
+              state={branch}
+              outlineState={outline}
+              viewMode={previewMode}
+              onViewModeChange={setPreviewMode}
+            />
           </>
         ) : showNone || search.error ? (
           <NoResult
@@ -239,7 +315,12 @@ export function App() {
       />
 
       {settingsOpen && (
-        <SettingsPopover ws={ws} autoHide={prefs.autoHide} onAutoHide={setAutoHide} onClose={closeSettings} />
+        <SettingsPopover
+          ws={ws}
+          autoHide={prefs.autoHide}
+          onAutoHide={setAutoHide}
+          onClose={closeSettings}
+        />
       )}
       <Toast toast={toast} />
     </main>

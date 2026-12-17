@@ -1,10 +1,16 @@
 import { isAppError } from '../lib/ipc';
+import type { ModelDownloadState } from '../lib/events';
 import type {
   DegradedReason,
   DirectoryState,
   ErrorCode,
   LocateResult,
   MatchBy,
+  ModelDownloadSource,
+  ModelPackageState,
+  ModelTier,
+  SearchMode,
+  SemanticProvider,
 } from '../lib/types';
 
 /** 命中方式：仅保留对“为什么搜到它”有说明价值的标签 */
@@ -40,19 +46,69 @@ const ERROR_TEXT: Record<ErrorCode, string> = {
   DISK_FULL: '磁盘空间不足',
   TIMEOUT: '等得有点久，请重试',
   HOTKEY_CONFLICT: '这个快捷键被其它程序占用了',
-  KEYCHAIN_UNAVAILABLE: '系统钥匙串暂不可用',
-  CONSENT_REQUIRED: '需要先同意相关说明才能继续',
-  MODEL_INVALID: '语义模型文件无效，需要重新下载',
-  MODEL_DOWNLOAD_FAILED: '模型下载失败',
-  PROVIDER_ERROR: '语义服务暂时不可用',
+  KEYCHAIN_UNAVAILABLE: '系统钥匙串暂不可用，无法安全保存密钥',
+  CONSENT_REQUIRED: '需要先确认云端外发说明才能继续',
+  MODEL_INVALID: '语义模型文件校验失败，请重新下载',
+  MODEL_DOWNLOAD_FAILED: '模型下载失败，请检查网络或切换镜像源',
+  PROVIDER_ERROR: '语义服务暂时不可用，请检查地址与模型名',
   CLIPBOARD_ERROR: '写入剪贴板失败',
   OPEN_FAILED: '没能用 XMind 打开这份导图',
   INTERNAL: '出了点小问题，请重试',
 };
 
+const FIELD_ERROR_HINT: Record<string, string> = {
+  shortcut: '快捷键格式无效，请使用如 Alt+Space 或 Ctrl+Alt+K',
+  path: '目录路径不存在或不可访问',
+  baseUrl: '服务地址格式不正确（Ollama 仅限本机地址，OpenAI 须使用 HTTPS）',
+  model: '请填写有效的模型名称',
+  secret: 'API 密钥不能为空',
+  relPath: '待屏蔽的路径无效',
+};
+
 export function errorText(err: unknown): string {
-  if (isAppError(err)) return ERROR_TEXT[err.code] ?? ERROR_TEXT.INTERNAL;
+  if (isAppError(err)) {
+    const hint = err.field ? FIELD_ERROR_HINT[err.field] : undefined;
+    if (err.code === 'INVALID_ARGUMENT' && hint) {
+      return hint;
+    }
+    return ERROR_TEXT[err.code] ?? ERROR_TEXT.INTERNAL;
+  }
   return ERROR_TEXT.INTERNAL;
+}
+
+export function humanizeStatusMessage(raw: string | null | undefined): string {
+  if (!raw) return '';
+  const lower = raw.toLowerCase();
+  if (lower.includes('api key cleared') || lower.includes('key not')) return '未配置 API 密钥';
+  if (lower.includes('not installed') || lower.includes('missing')) return '模型包尚未下载安装';
+  if (lower.includes('provider is off')) return '语义提供方未开启';
+  if (lower.includes('failed to load')) return '模型加载失败，请尝试重新下载或切换档位';
+  if (lower.includes('timeout')) return '连接超时，请检查服务是否运行';
+  if (lower.includes('connection') || lower.includes('refused')) return '无法连接到语义服务';
+  if (lower.includes('401') || lower.includes('403') || lower.includes('unauthorized')) {
+    return '鉴权失败，请检查 API 密钥';
+  }
+  if (lower.includes('429') || lower.includes('rate')) return '请求过于频繁，已触发限流';
+  if (lower.includes('dim')) return '返回向量维度与当前模型不匹配';
+  if (/[\u4e00-\u9fa5]/.test(raw) && !raw.includes('{') && raw.length <= 80) {
+    return raw;
+  }
+  return '服务暂不可用，请检查配置后重试';
+}
+
+export function notificationText(code: string): string {
+  if (code in ERROR_TEXT) {
+    return ERROR_TEXT[code as ErrorCode];
+  }
+  switch (code) {
+    case 'OK':
+    case 'READY':
+      return '操作已完成';
+    case 'MODEL_DOWNLOADED':
+      return '语义模型已就绪';
+    default:
+      return '收到一条系统提示';
+  }
 }
 
 export const DIR_STATE_TEXT: Record<DirectoryState, string> = {
@@ -68,6 +124,60 @@ export const DEGRADED_TEXT: Partial<Record<DegradedReason, string>> = {
   providerError: '语义服务异常，已回退为关键词检索',
   partialCoverage: '语义索引尚未覆盖全部导图',
 };
+
+export const SEARCH_MODE_LABEL: Record<SearchMode, string> = {
+  hybrid: '混合',
+  lexical: '精确',
+  semantic: '语义',
+};
+
+export const PROVIDER_LABEL: Record<SemanticProvider, string> = {
+  off: '关闭',
+  onnx: '本地 ONNX',
+  ollama: 'Ollama',
+  openai: 'OpenAI 兼容',
+};
+
+export const TIER_LABEL: Record<ModelTier, string> = {
+  fast: '轻量极速',
+  precise: '高精度多语',
+};
+
+export const TIER_DESC: Record<ModelTier, string> = {
+  fast: 'BGE Small ZH · 512 维 · 约 24 MB',
+  precise: 'Multilingual E5 · 768 维 · 约 295 MB',
+};
+
+export const PACKAGE_STATE_LABEL: Record<ModelPackageState, string> = {
+  missing: '未下载',
+  partial: '有断点缓存',
+  installed: '已安装',
+  invalid: '校验失败',
+};
+
+export const DOWNLOAD_SOURCE_LABEL: Record<ModelDownloadSource, string> = {
+  auto: '自动选源',
+  'hf-mirror': '国内镜像',
+  huggingface: '官方源',
+  modelscope: '魔搭社区',
+};
+
+export const DOWNLOAD_STATE_LABEL: Record<ModelDownloadState, string> = {
+  downloading: '下载中',
+  verifying: '校验完整性中',
+  done: '下载完成',
+  failed: '下载失败',
+};
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb.toFixed(0)} KB`;
+  const mb = kb / 1024;
+  if (mb < 1024) return `${mb.toFixed(1)} MB`;
+  return `${(mb / 1024).toFixed(2)} GB`;
+}
 
 export interface Feedback {
   tone: 'ok' | 'warn';

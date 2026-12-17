@@ -1,33 +1,58 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { subscribeIpcEvent, type UnlistenFn } from '../lib/events';
-import { ipc } from '../lib/ipc';
+import {
+  subscribeIpcEvent,
+  type ModelDownloadProgressEvent,
+  type UnlistenFn,
+} from '../lib/events';
+import { assertIpcMajorCompatible, ipc, isAppError } from '../lib/ipc';
 import type {
+  AppInfo,
   Capsule,
   Directory,
+  Exclusion,
+  ExclusionKind,
   Id,
   IndexingStatus,
+  ModelDownloadSource,
+  ModelTier,
+  SemanticConfig,
+  SemanticConnectionTestResult,
   SemanticStatus,
   Settings,
 } from '../lib/types';
-import { errorText } from '../utils/labels';
+import { errorText, notificationText } from '../utils/labels';
+import { pickDirectoryDialog } from '../utils/tauriWindow';
+import type { ToastTone } from './useToast';
 
-/** 目录 / 设置 / 索引状态等“背景信息”：只读为主，事件驱动刷新 */
-export function useWorkspace(notifyError: (text: string) => void) {
+/** 目录 / 设置 / 索引与语义状态：启动握手 + 5 类实时事件驱动刷新 */
+export function useWorkspace(notify: (tone: ToastTone, text: string) => void) {
+  const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
+  const [versionError, setVersionError] = useState<string | null>(null);
   const [settings, setSettings] = useState<Settings | null>(null);
   const [directories, setDirectories] = useState<Directory[]>([]);
   const [capsules, setCapsules] = useState<Capsule[]>([]);
+  const [exclusions, setExclusions] = useState<Exclusion[]>([]);
   const [indexing, setIndexing] = useState<IndexingStatus | null>(null);
   const [semantic, setSemantic] = useState<SemanticStatus | null>(null);
+  const [downloadProgress, setDownloadProgress] = useState<ModelDownloadProgressEvent | null>(null);
+  const [downloadingTier, setDownloadingTier] = useState<ModelTier | null>(null);
   const [loaded, setLoaded] = useState(false);
-  /** 数据发生变化（文件增删改 / 索引完成）时自增，用来触发重新检索 */
+  /** 数据发生变化（文件增删改 / 屏蔽变更 / 索引完成）时自增，用来触发重新检索 */
   const [revision, setRevision] = useState(0);
-  const notifyRef = useRef(notifyError);
-  notifyRef.current = notifyError;
+
+  const notifyRef = useRef(notify);
+  notifyRef.current = notify;
+  const cancelRequestedRef = useRef(false);
 
   const refreshDirs = useCallback(async () => {
-    const [dirs, caps] = await Promise.all([ipc.listDirectories(), ipc.listDirectoryCapsules()]);
+    const [dirs, caps, exs] = await Promise.all([
+      ipc.listDirectories(),
+      ipc.listDirectoryCapsules(),
+      ipc.listExclusions(),
+    ]);
     setDirectories(dirs);
     setCapsules(caps);
+    setExclusions(exs);
   }, []);
 
   const refreshStatus = useCallback(async () => {
@@ -36,24 +61,36 @@ export function useWorkspace(notifyError: (text: string) => void) {
     setSemantic(sem);
   }, []);
 
+  // 启动版本握手与初始数据拉取
   useEffect(() => {
     let alive = true;
-    Promise.all([ipc.getSettings(), refreshDirs(), refreshStatus()])
-      .then(([s]) => {
+    (async () => {
+      try {
+        const info = await ipc.getAppInfo();
+        assertIpcMajorCompatible(info);
+        if (!alive) return;
+        setAppInfo(info);
+        const [s] = await Promise.all([ipc.getSettings(), refreshDirs(), refreshStatus()]);
         if (!alive) return;
         setSettings(s);
         setLoaded(true);
-      })
-      .catch((err: unknown) => {
+      } catch (err: unknown) {
         if (!alive) return;
+        if (isAppError(err) && err.code === 'VERSION_MISMATCH') {
+          setVersionError(errorText(err));
+          setLoaded(true);
+          return;
+        }
         setLoaded(true);
-        notifyRef.current(errorText(err));
-      });
+        notifyRef.current('error', errorText(err));
+      }
+    })();
     return () => {
       alive = false;
     };
   }, [refreshDirs, refreshStatus]);
 
+  // 订阅全部 5 条实时后端事件
   useEffect(() => {
     let alive = true;
     const offs: UnlistenFn[] = [];
@@ -63,12 +100,15 @@ export function useWorkspace(notifyError: (text: string) => void) {
         else off();
       });
     };
+
     bind(
       subscribeIpcEvent('files-changed', () => {
         setRevision((r) => r + 1);
         void refreshDirs().catch(() => undefined);
+        void refreshStatus().catch(() => undefined);
       }),
     );
+
     bind(
       subscribeIpcEvent('indexing-progress', (e) => {
         setIndexing((prev) =>
@@ -83,7 +123,50 @@ export function useWorkspace(notifyError: (text: string) => void) {
         }
       }),
     );
-    bind(subscribeIpcEvent('semantic-progress', () => void refreshStatus().catch(() => undefined)));
+
+    bind(
+      subscribeIpcEvent('semantic-progress', (e) => {
+        setSemantic((prev) =>
+          prev ? { ...prev, vectorReady: e.vectorReady, eligible: e.eligible } : prev,
+        );
+        void ipc
+          .getSemanticStatus()
+          .then((sem) => {
+            if (alive) setSemantic(sem);
+          })
+          .catch(() => undefined);
+      }),
+    );
+
+    bind(
+      subscribeIpcEvent('model-download-progress', (e) => {
+        setDownloadProgress(e);
+        if (e.state === 'done' || e.state === 'failed') {
+          setDownloadingTier(null);
+          void ipc
+            .getSemanticStatus()
+            .then((sem) => {
+              if (alive) setSemantic(sem);
+            })
+            .catch(() => undefined);
+          if (e.state === 'done') {
+            setRevision((r) => r + 1);
+            notifyRef.current('ok', '语义模型已安装并校验通过');
+          } else if (!cancelRequestedRef.current) {
+            notifyRef.current('warn', '模型下载未完成，可稍后从断点续传');
+          }
+          cancelRequestedRef.current = false;
+        }
+      }),
+    );
+
+    bind(
+      subscribeIpcEvent('app-notification', (e) => {
+        const tone: ToastTone = e.level === 'info' ? 'ok' : e.level === 'warn' ? 'warn' : 'error';
+        notifyRef.current(tone, notificationText(e.code));
+      }),
+    );
+
     return () => {
       alive = false;
       offs.forEach((off) => off());
@@ -95,66 +178,222 @@ export function useWorkspace(notifyError: (text: string) => void) {
       await fn();
       return true;
     } catch (err) {
-      notifyRef.current(errorText(err));
+      notifyRef.current('error', errorText(err));
       return false;
     }
   }, []);
 
+  const updateSettings = useCallback(
+    async (next: Settings): Promise<boolean> => {
+      if (!settings) return false;
+      const prev = settings;
+      setSettings(next);
+      const ok = await run(async () => {
+        const saved = await ipc.updateSettings(next);
+        setSettings(saved);
+      });
+      if (!ok) setSettings(prev);
+      return ok;
+    },
+    [run, settings],
+  );
+
   const setLocateEnabled = useCallback(
     async (locateEnabled: boolean) => {
       if (!settings) return;
-      const prev = settings;
-      setSettings({ ...settings, locateEnabled });
-      const ok = await run(async () => setSettings(await ipc.updateSettings({ ...prev, locateEnabled })));
-      if (!ok) setSettings(prev);
+      await updateSettings({ ...settings, locateEnabled });
     },
-    [run, settings],
+    [settings, updateSettings],
   );
 
   const toggleDirectory = useCallback(
     async (dirId: Id, enabled: boolean) => {
       setDirectories((ds) => ds.map((d) => (d.id === dirId ? { ...d, enabled } : d)));
-      await run(() => ipc.toggleDirectory(dirId, enabled));
+      const ok = await run(() => ipc.toggleDirectory(dirId, enabled));
       await refreshDirs().catch(() => undefined);
-      setRevision((r) => r + 1);
+      await refreshStatus().catch(() => undefined);
+      if (ok) setRevision((r) => r + 1);
     },
-    [refreshDirs, run],
+    [refreshDirs, refreshStatus, run],
   );
 
-  const rescanDirectory = useCallback((dirId: Id) => run(() => ipc.rescanDirectory(dirId)), [run]);
+  const rescanDirectory = useCallback(
+    async (dirId: Id) => {
+      const ok = await run(() => ipc.rescanDirectory(dirId));
+      if (ok) notifyRef.current('ok', '已开始重新扫描目录');
+    },
+    [run],
+  );
 
   const removeDirectory = useCallback(
     async (dirId: Id) => {
-      await run(() => ipc.removeDirectory(dirId));
+      const ok = await run(() => ipc.removeDirectory(dirId));
       await refreshDirs().catch(() => undefined);
-      setRevision((r) => r + 1);
+      await refreshStatus().catch(() => undefined);
+      if (ok) setRevision((r) => r + 1);
     },
-    [refreshDirs, run],
+    [refreshDirs, refreshStatus, run],
   );
 
   const addDirectory = useCallback(
-    async (path: string) => {
-      const ok = await run(() => ipc.addDirectory(path.trim()));
+    async (path: string, alias?: string | null) => {
+      const trimmed = path.trim();
+      if (!trimmed) return false;
+      const cleanAlias = alias?.trim() ? alias.trim() : null;
+      const ok = await run(() => ipc.addDirectory(trimmed, cleanAlias));
       await refreshDirs().catch(() => undefined);
+      await refreshStatus().catch(() => undefined);
       if (ok) setRevision((r) => r + 1);
       return ok;
     },
-    [refreshDirs, run],
+    [refreshDirs, refreshStatus, run],
   );
+
+  const pickAndAddDirectory = useCallback(async (): Promise<boolean> => {
+    try {
+      const picked = await pickDirectoryDialog();
+      if (!picked) return false;
+      return await addDirectory(picked);
+    } catch (err) {
+      notifyRef.current('error', errorText(err));
+      return false;
+    }
+  }, [addDirectory]);
+
+  const addExclusion = useCallback(
+    async (dirId: Id, kind: ExclusionKind, relPath: string, displayLabel?: string) => {
+      const ok = await run(() => ipc.addExclusion(dirId, kind, relPath));
+      await refreshDirs().catch(() => undefined);
+      await refreshStatus().catch(() => undefined);
+      if (ok) {
+        setRevision((r) => r + 1);
+        notifyRef.current('ok', `已屏蔽${displayLabel ? `「${displayLabel}」` : ''}，可在设置中恢复`);
+      }
+      return ok;
+    },
+    [refreshDirs, refreshStatus, run],
+  );
+
+  const removeExclusion = useCallback(
+    async (exclusionId: Id) => {
+      const ok = await run(() => ipc.removeExclusion(exclusionId));
+      await refreshDirs().catch(() => undefined);
+      await refreshStatus().catch(() => undefined);
+      if (ok) {
+        setRevision((r) => r + 1);
+        notifyRef.current('ok', '已恢复该范围的检索可见性');
+      }
+      return ok;
+    },
+    [refreshDirs, refreshStatus, run],
+  );
+
+  const configureSemantic = useCallback(async (config: SemanticConfig): Promise<SemanticStatus | null> => {
+    try {
+      const next = await ipc.configureSemantic(config);
+      setSemantic(next);
+      setRevision((r) => r + 1);
+      return next;
+    } catch (err) {
+      notifyRef.current('error', errorText(err));
+      return null;
+    }
+  }, []);
+
+  const setApiKey = useCallback(
+    async (secret: string): Promise<boolean> => {
+      const ok = await run(() => ipc.setApiKey(secret));
+      await refreshStatus().catch(() => undefined);
+      if (ok) notifyRef.current('ok', 'API 密钥已安全存入系统钥匙串');
+      return ok;
+    },
+    [refreshStatus, run],
+  );
+
+  const clearApiKey = useCallback(async (): Promise<boolean> => {
+    const ok = await run(() => ipc.clearApiKey());
+    await refreshStatus().catch(() => undefined);
+    if (ok) notifyRef.current('ok', '已清除系统钥匙串中的 API 密钥');
+    return ok;
+  }, [refreshStatus, run]);
+
+  const downloadModel = useCallback(
+    async (tier: ModelTier, source: ModelDownloadSource): Promise<boolean> => {
+      cancelRequestedRef.current = false;
+      setDownloadingTier(tier);
+      setDownloadProgress({
+        tier,
+        downloaded: 0,
+        total: 0,
+        source,
+        state: 'downloading',
+      });
+      try {
+        await ipc.downloadModel(tier, source);
+        await refreshStatus().catch(() => undefined);
+        setRevision((r) => r + 1);
+        return true;
+      } catch (err) {
+        await refreshStatus().catch(() => undefined);
+        if (isAppError(err) && err.code === 'CANCELLED') {
+          notifyRef.current('warn', '已暂停下载，可随时从断点续传');
+          return false;
+        }
+        notifyRef.current('error', errorText(err));
+        return false;
+      } finally {
+        setDownloadingTier(null);
+      }
+    },
+    [refreshStatus],
+  );
+
+  const cancelModelDownload = useCallback(async (): Promise<boolean> => {
+    cancelRequestedRef.current = true;
+    const ok = await run(() => ipc.cancelModelDownload());
+    if (!ok) cancelRequestedRef.current = false;
+    return ok;
+  }, [run]);
+
+  const testSemanticConnection = useCallback(async (): Promise<SemanticConnectionTestResult | null> => {
+    try {
+      const res = await ipc.testSemanticConnection();
+      await refreshStatus().catch(() => undefined);
+      return res;
+    } catch (err) {
+      notifyRef.current('error', errorText(err));
+      return null;
+    }
+  }, [refreshStatus]);
 
   return {
     loaded,
+    appInfo,
+    versionError,
     settings,
     directories,
     capsules,
+    exclusions,
     indexing,
     semantic,
+    downloadProgress,
+    downloadingTier,
     revision,
+    updateSettings,
     setLocateEnabled,
     toggleDirectory,
     rescanDirectory,
     removeDirectory,
     addDirectory,
+    pickAndAddDirectory,
+    addExclusion,
+    removeExclusion,
+    configureSemantic,
+    setApiKey,
+    clearApiKey,
+    downloadModel,
+    cancelModelDownload,
+    testSemanticConnection,
   };
 }
 

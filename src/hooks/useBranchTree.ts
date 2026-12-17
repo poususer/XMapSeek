@@ -49,7 +49,7 @@ export function useBranchTree(hit: Hit | null, revision: number): TreeState {
       alive = false;
       window.clearTimeout(timer);
     };
-  }, [key, fileId, topicId]);
+  }, [key, fileId, topicId, revision]);
 
   return state;
 }

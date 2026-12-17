@@ -1,11 +1,21 @@
 import type { RefObject } from 'react';
-import type { IndexingStatus } from '../lib/types';
-import { IconButton } from './ui/IconButton';
+import type { IndexingStatus, SearchMode } from '../lib/types';
 import { Icon } from './ui/Icon';
+import { IconButton } from './ui/IconButton';
+import { Segmented, type SegmentedOption } from './ui/Segmented';
+
+const MODE_OPTIONS: readonly SegmentedOption<SearchMode>[] = [
+  { value: 'hybrid', label: '混合', title: '关键词 + 语义融合检索（语义未就绪时自动降级）' },
+  { value: 'lexical', label: '精确', title: '仅关键词、拼音与首字母检索' },
+  { value: 'semantic', label: '语义', title: '优先语义向量召回' },
+];
 
 interface SearchBarProps {
   value: string;
   onChange: (v: string) => void;
+  mode: SearchMode;
+  onModeChange: (m: SearchMode) => void;
+  semanticReady: boolean;
   inputRef: RefObject<HTMLInputElement | null>;
   busy: boolean;
   indexing: IndexingStatus | null;
@@ -16,6 +26,9 @@ interface SearchBarProps {
 export function SearchBar({
   value,
   onChange,
+  mode,
+  onModeChange,
+  semanticReady,
   inputRef,
   busy,
   indexing,
@@ -23,6 +36,12 @@ export function SearchBar({
   onToggleSettings,
 }: SearchBarProps) {
   const indexingNow = indexing !== null && indexing.state !== 'idle';
+  const modeOptions = MODE_OPTIONS.map((o) =>
+    o.value === 'semantic' && !semanticReady
+      ? { ...o, title: '语义模型尚未就绪，可在设置中开启或下载' }
+      : o,
+  );
+
   return (
     <header className="searchbar">
       <span className="searchbar__icon">
@@ -56,7 +75,19 @@ export function SearchBar({
           )}
         </span>
       )}
-      <IconButton label="目录与选项（Ctrl+,）" active={settingsOpen} onClick={onToggleSettings}>
+      <Segmented
+        label="检索模式"
+        size="xs"
+        options={modeOptions}
+        value={mode}
+        onChange={onModeChange}
+      />
+      <IconButton
+        label="目录与选项（Ctrl+,）"
+        data-settings-toggle="true"
+        active={settingsOpen}
+        onClick={onToggleSettings}
+      >
         <Icon name="gear" size={18} />
       </IconButton>
       <div className={`searchbar__progress${busy ? ' is-on' : ''}`} aria-hidden="true" />

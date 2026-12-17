@@ -305,3 +305,53 @@ button.chip:active {
 .field::placeholder {
   color: var(--faint);
 }
+.field--mono {
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.field--alias {
+  flex: 0 0 92px;
+}
+
+.ui-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  background: var(--sunken);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  flex: none;
+}
+.ui-seg__btn {
+  height: 24px;
+  padding: 0 10px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--dim);
+  background: transparent;
+  border: 0;
+  border-radius: 7px;
+  white-space: nowrap;
+  transition:
+    background 0.15s,
+    color 0.15s,
+    box-shadow 0.15s;
+}
+.ui-seg--xs .ui-seg__btn {
+  height: 21px;
+  padding: 0 8px;
+  font-size: 11.5px;
+  border-radius: 6px;
+}
+.ui-seg__btn:hover:not(:disabled):not(.is-on) {
+  color: var(--text);
+}
+.ui-seg__btn.is-on {
+  color: var(--accent);
+  background: var(--raised);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+.ui-seg__btn:disabled {
+  opacity: 0.45;
+}
