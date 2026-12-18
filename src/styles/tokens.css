@@ -1,0 +1,67 @@
+/* 墨 × 朱砂：暖调纸墨配色，随系统深浅色自动切换 */
+:root {
+  color-scheme: light dark;
+
+  --bg: #f4efe6;
+  --panel: #fffcf6;
+  --raised: #ffffff;
+  --sunken: #f6f0e5;
+  --line: rgba(70, 48, 24, 0.1);
+  --line-strong: rgba(70, 48, 24, 0.18);
+
+  --text: #2b2118;
+  --dim: #6e6052;
+  --faint: #a2937f;
+
+  --accent: #e2491d;
+  --accent-ink: #ffffff;
+  --accent-soft: rgba(226, 73, 29, 0.09);
+  --accent-line: rgba(226, 73, 29, 0.38);
+  --mark-bg: rgba(226, 73, 29, 0.15);
+  --mark-ink: #b3340d;
+
+  --ok: #2f8f5b;
+  --warn: #b7791f;
+  --err: #c4382b;
+
+  --shadow-card: 0 1px 0 rgba(255, 255, 255, 0.7) inset, 0 18px 50px -18px rgba(80, 50, 20, 0.35);
+  --shadow-pop: 0 16px 44px -10px rgba(60, 36, 14, 0.38), 0 0 0 1px var(--line);
+
+  --radius: 16px;
+  --radius-sm: 10px;
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+
+  --font: 'Segoe UI Variable Text', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI',
+    'Hiragino Sans GB', system-ui, sans-serif;
+  --mono: 'Cascadia Mono', 'SF Mono', ui-monospace, Consolas, monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f0c0a;
+    --panel: #1a1511;
+    --raised: #241d18;
+    --sunken: #15110e;
+    --line: rgba(255, 232, 205, 0.08);
+    --line-strong: rgba(255, 232, 205, 0.16);
+
+    --text: #f3eadd;
+    --dim: #b3a392;
+    --faint: #7d6f61;
+
+    --accent: #ff6a3d;
+    --accent-ink: #1b0d06;
+    --accent-soft: rgba(255, 106, 61, 0.13);
+    --accent-line: rgba(255, 106, 61, 0.45);
+    --mark-bg: rgba(255, 106, 61, 0.22);
+    --mark-ink: #ffb391;
+
+    --ok: #5cc48a;
+    --warn: #e5b45a;
+    --err: #ff7b6b;
+
+    --shadow-card: 0 1px 0 rgba(255, 240, 220, 0.05) inset, 0 24px 60px -20px rgba(0, 0, 0, 0.7);
+    --shadow-pop: 0 18px 50px -10px rgba(0, 0, 0, 0.75), 0 0 0 1px var(--line-strong);
+  }
+}

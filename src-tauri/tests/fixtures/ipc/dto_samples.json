@@ -1,0 +1,240 @@
+{
+  "appInfo": {
+    "appVersion": "0.1.0",
+    "ipcVersion": "1.0.0"
+  },
+  "settings": {
+    "shortcut": "Alt+Space",
+    "locateEnabled": false
+  },
+  "directory": {
+    "id": 1,
+    "path": "C:/MindMaps",
+    "alias": "Work",
+    "enabled": true,
+    "state": "watching",
+    "fileCount": 12
+  },
+  "capsule": {
+    "dirId": 1,
+    "subdir": "architecture",
+    "displayName": "architecture",
+    "fileCount": 5,
+    "excluded": false
+  },
+  "exclusion": {
+    "id": 10,
+    "dirId": 1,
+    "kind": "dir",
+    "relPath": "archive"
+  },
+  "searchRequest": {
+    "query": "swdt",
+    "mode": "hybrid",
+    "limit": 50,
+    "offset": 0,
+    "pathFilters": [
+      {
+        "dirId": 1,
+        "subdir": ""
+      }
+    ],
+    "fileId": 101,
+    "requestId": "req-1"
+  },
+  "searchResponse": {
+    "total": 1,
+    "truncated": false,
+    "hits": [
+      {
+        "fileId": 101,
+        "dirId": 1,
+        "fileName": "design.xmind",
+        "relPath": "architecture/design.xmind",
+        "fileStale": false,
+        "topicId": "topic-1",
+        "title": "思维导图",
+        "titleRanges": [[0, 4]],
+        "snippet": "核心结构说明",
+        "labels": ["core", "v1"],
+        "sheetTitle": "Main",
+        "breadcrumb": ["Main", "Root", "思维导图"],
+        "depth": 2,
+        "matchedBy": ["initials", "fullPinyin"],
+        "score": 42.5,
+        "rank": 1
+      }
+    ],
+    "groups": [
+      {
+        "fileId": 101,
+        "fileName": "design.xmind",
+        "relPath": "architecture/design.xmind",
+        "count": 1,
+        "bestRank": 1,
+        "hits": [
+          {
+            "fileId": 101,
+            "dirId": 1,
+            "fileName": "design.xmind",
+            "relPath": "architecture/design.xmind",
+            "fileStale": false,
+            "topicId": "topic-1",
+            "title": "思维导图",
+            "titleRanges": [[0, 4]],
+            "snippet": "核心结构说明",
+            "labels": ["core", "v1"],
+            "sheetTitle": "Main",
+            "breadcrumb": ["Main", "Root", "思维导图"],
+            "depth": 2,
+            "matchedBy": ["initials", "fullPinyin"],
+            "score": 42.5,
+            "rank": 1
+          }
+        ]
+      }
+    ],
+    "coverage": {
+      "mode": "lexical",
+      "vectorReady": 0,
+      "eligible": 10
+    },
+    "degraded": {
+      "reason": "semanticOff"
+    },
+    "tookMs": 4
+  },
+  "localTree": {
+    "path": [
+      { "topicId": null, "title": "Main" },
+      { "topicId": "root-1", "title": "Root" },
+      { "topicId": "topic-1", "title": "思维导图" }
+    ],
+    "parent": {
+      "topicId": "root-1",
+      "parentTopicId": null,
+      "title": "Root",
+      "notes": "",
+      "labels": [],
+      "depth": 0,
+      "hasChildren": true,
+      "ordinal": 0,
+      "kind": "root"
+    },
+    "focus": {
+      "topicId": "topic-1",
+      "parentTopicId": "root-1",
+      "title": "思维导图",
+      "notes": "核心结构说明",
+      "labels": ["core"],
+      "depth": 1,
+      "hasChildren": false,
+      "ordinal": 0,
+      "kind": "attached"
+    },
+    "siblings": [],
+    "children": [],
+    "fileRev": 3
+  },
+  "outline": {
+    "fileId": 101,
+    "fileRev": 3,
+    "sheets": [{ "sheetId": "sheet-1", "title": "Main" }],
+    "nodes": [
+      {
+        "topicId": "root-1",
+        "parentTopicId": null,
+        "sheetId": "sheet-1",
+        "depth": 0,
+        "title": "Root",
+        "notes": "",
+        "labels": []
+      }
+    ]
+  },
+  "indexingStatus": {
+    "state": "indexing",
+    "current": 3,
+    "total": 10,
+    "currentFile": "design.xmind",
+    "failedFiles": 0,
+    "embedPending": 4
+  },
+  "copyBranchResult": {
+    "nodeCount": 5,
+    "bytes": 128
+  },
+  "locateResult": {
+    "opened": true,
+    "locate": "aborted",
+    "clipboard": "changed",
+    "reason": "clipboard modified by user"
+  },
+  "semanticStatus": {
+    "config": {
+      "provider": "onnx",
+      "onnxTier": "fast"
+    },
+    "modelId": "onnx:bge-small-zh-v1.5@rev1#s1",
+    "ready": true,
+    "packages": [
+      {
+        "tier": "fast",
+        "state": "installed",
+        "bytes": 95000000,
+        "total": 95000000
+      },
+      {
+        "tier": "precise",
+        "state": "missing",
+        "bytes": 0,
+        "total": 420000000
+      }
+    ],
+    "hasApiKey": false,
+    "lastError": null,
+    "vectorReady": 100,
+    "eligible": 100
+  },
+  "semanticConnectionTestResult": {
+    "ok": true,
+    "dim": 512,
+    "latencyMs": 15
+  },
+  "appError": {
+    "code": "TIMEOUT",
+    "message": "Semantic request timed out",
+    "retryable": true,
+    "field": "query"
+  },
+  "events": {
+    "indexingProgress": {
+      "state": "scanning",
+      "current": 1,
+      "total": 4,
+      "currentFile": "a.xmind"
+    },
+    "filesChanged": {
+      "dirId": 1,
+      "added": 2,
+      "removed": 0,
+      "modified": 1
+    },
+    "semanticProgress": {
+      "vectorReady": 50,
+      "eligible": 100
+    },
+    "modelDownloadProgress": {
+      "tier": "fast",
+      "downloaded": 1024,
+      "total": 2048,
+      "source": "hf-mirror",
+      "state": "verifying"
+    },
+    "appNotification": {
+      "level": "warn",
+      "code": "HOTKEY_CONFLICT",
+      "message": "Global shortcut conflict"
+    }
+  }
+}

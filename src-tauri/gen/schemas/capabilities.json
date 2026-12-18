@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Minimal capability for XMapSeek main window (no shell/fs/opener)","local":true,"windows":["main"],"permissions":["core:default","core:window:allow-hide","core:window:allow-show","core:window:allow-set-focus","dialog:allow-open"]}}
