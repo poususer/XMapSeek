@@ -100,26 +100,28 @@ impl ErrorTracker {
         }
     }
 
-    /// A clean scan of `dir_id` resolves its own error; `pending` is the surviving watch error.
-    fn settle_clean(&self, dir_id: Id, pending: Option<String>) {
-        if let Ok(mut g) = self.0.lock() {
-            g.by_dir.remove(&dir_id);
-            g.current = pending;
-        }
+    /// A clean scan of `dir_id` resolves its own error and recomputes `last_error` from any
+    /// surviving watch errors and other directories' recorded scan errors.
+    fn settle_clean(&self, dir_id: Id, active_watch_errors: Vec<String>) {
+        self.recompute_after_dir_clear(dir_id, active_watch_errors);
     }
 
     /// Drops `dir_id` as an error source and recomputes `last_error` from the remaining valid
     /// sources (`watch_errors` of other directories plus other directories' recorded errors).
     fn forget_dir(&self, dir_id: Id, remaining_watch_errors: Vec<String>) {
+        self.recompute_after_dir_clear(dir_id, remaining_watch_errors);
+    }
+
+    fn recompute_after_dir_clear(&self, dir_id: Id, watch_errors: Vec<String>) {
         if let Ok(mut g) = self.0.lock() {
             g.by_dir.remove(&dir_id);
-            let Some(cur) = g.current.clone() else {
-                return;
-            };
-            let mut sources = remaining_watch_errors;
+            let mut sources = watch_errors;
             sources.extend(g.by_dir.values().cloned());
-            if !sources.contains(&cur) {
-                g.current = sources.into_iter().next();
+            match g.current.as_ref() {
+                Some(cur) if sources.contains(cur) => {}
+                _ => {
+                    g.current = sources.into_iter().next();
+                }
             }
         }
     }
@@ -548,12 +550,20 @@ impl LibraryWatcher {
                         message: format!("{} file(s) failed to index during scan", report.failed),
                     });
                 } else {
-                    let pending_watch_err = watch_errors.lock().ok().and_then(|we| {
-                        we.get(&dir_id)
-                            .cloned()
-                            .or_else(|| we.values().next().cloned())
-                    });
-                    last_error.settle_clean(dir_id, pending_watch_err);
+                    let active_watch_errors = watch_errors
+                        .lock()
+                        .map(|we| {
+                            let mut errs: Vec<String> =
+                                we.get(&dir_id).cloned().into_iter().collect();
+                            errs.extend(
+                                we.iter()
+                                    .filter(|(id, _)| **id != dir_id)
+                                    .map(|(_, code)| code.clone()),
+                            );
+                            errs
+                        })
+                        .unwrap_or_default();
+                    last_error.settle_clean(dir_id, active_watch_errors);
                 }
 
                 if report.added > 0 || report.removed > 0 || report.modified > 0 {

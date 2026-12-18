@@ -17,7 +17,7 @@ use xmapseek_lib::library::scanner::ScannerConfig;
 use xmapseek_lib::library::watcher::{
     notify_error_kind, DirWatcherBackend, EventSink, LibraryWatcher, WatcherConfig,
 };
-use xmapseek_lib::storage::directories::get_directory;
+use xmapseek_lib::storage::directories::{get_directory, set_directory_enabled};
 use xmapseek_lib::storage::files::get_file_by_key;
 use xmapseek_lib::storage::topics::list_topics_by_file;
 use xmapseek_lib::storage::Storage;
@@ -468,4 +468,79 @@ fn notify_error_kind_never_contains_local_paths() {
 
     let io = notify::Error::io(std::io::Error::other("boom")).add_path(secret);
     assert_eq!(notify_error_kind(&io), "io");
+}
+
+#[test]
+fn clean_scan_of_dir_b_preserves_dir_a_scan_error_until_dir_a_removed() {
+    let ws = temp_workspace("xms_lib_watch_multi_dir_clean_preserves_err");
+    let root_a = ws.join("maps_a");
+    let root_b = ws.join("maps_b");
+    std::fs::create_dir_all(&root_a).unwrap();
+    std::fs::create_dir_all(&root_b).unwrap();
+
+    // Directory A has a corrupt file so its scan fails; Directory B is completely valid.
+    std::fs::write(root_a.join("broken.xmind"), b"not-a-valid-xmind-zip").unwrap();
+    write_xmind_file(
+        &root_b.join("ok.xmind"),
+        &[("s1", "Main", FixtureTopic::simple("r1", "Ok"))],
+    );
+
+    let storage = Storage::open(&ws.join("multi_dir_err.db")).unwrap();
+    let dir_a = storage
+        .write(|conn| Ok(add_directory_checked(conn, root_a.to_str().unwrap(), None)?.0))
+        .unwrap();
+    let dir_b = storage
+        .write(|conn| Ok(add_directory_checked(conn, root_b.to_str().unwrap(), None)?.0))
+        .unwrap();
+
+    let sink = Arc::new(RecordingSink::default());
+    let watcher = Arc::new(
+        LibraryWatcher::start(
+            storage.clone(),
+            WatcherConfig {
+                debounce_ms: 80,
+                max_dirty_paths: 16,
+                scanner: ScannerConfig {
+                    sharing_retry_delays_ms: [10, 20, 30],
+                },
+            },
+            sink,
+        )
+        .unwrap(),
+    );
+
+    // Multi-dir startup scans A (fails) then B (clean) — B must not clobber A's error.
+    watcher.start_all_with_reporting();
+    assert_eq!(
+        watcher.indexing_status().unwrap().last_error.as_deref(),
+        Some("UNSUPPORTED_FORMAT")
+    );
+
+    // A subsequent clean scan of B also preserves A's error.
+    watcher.watch_and_scan_directory(dir_b.id).unwrap();
+    assert_eq!(
+        watcher.indexing_status().unwrap().last_error.as_deref(),
+        Some("UNSUPPORTED_FORMAT")
+    );
+
+    // Disabling directory A clears last_error automatically.
+    toggle_directory_impl(&storage, Some(&watcher), dir_a.id, false).unwrap();
+    assert_eq!(watcher.indexing_status().unwrap().last_error, None);
+
+    // Re-enabling directory A restores the error, and removing it clears last_error again.
+    storage
+        .write(|conn| set_directory_enabled(conn, dir_a.id, true))
+        .unwrap();
+    watcher.watch_and_scan_directory(dir_a.id).unwrap();
+    watcher.watch_and_scan_directory(dir_b.id).unwrap();
+    assert_eq!(
+        watcher.indexing_status().unwrap().last_error.as_deref(),
+        Some("UNSUPPORTED_FORMAT")
+    );
+
+    remove_directory_impl(&storage, Some(&watcher), dir_a.id).unwrap();
+    assert_eq!(watcher.indexing_status().unwrap().last_error, None);
+
+    watcher.shutdown();
+    let _ = std::fs::remove_dir_all(&ws);
 }
