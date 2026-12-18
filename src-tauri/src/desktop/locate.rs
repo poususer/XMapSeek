@@ -496,9 +496,9 @@ impl LocateCoordinator {
 }
 
 pub fn is_xmind_process(process_name: &str) -> bool {
-    let base = Path::new(process_name)
-        .file_name()
-        .and_then(|s| s.to_str())
+    let base = process_name
+        .rsplit(['/', '\\'])
+        .find(|segment| !segment.is_empty() && *segment != ".")
         .unwrap_or(process_name)
         .to_ascii_lowercase();
     base == "xmind.exe" || base == "xmind" || base.starts_with("xmind ")
