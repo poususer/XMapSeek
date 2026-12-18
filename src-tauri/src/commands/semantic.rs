@@ -17,7 +17,9 @@ pub fn configure_semantic_impl(
     semantic: &SemanticManager,
     config: SemanticConfig,
 ) -> Result<SemanticStatus, AppError> {
-    semantic.configure(config)
+    let status = semantic.configure(config)?;
+    semantic.storage().refresh_config_backup()?;
+    Ok(status)
 }
 
 pub fn set_api_key_impl(semantic: &SemanticManager, secret: String) -> Result<(), AppError> {
@@ -58,9 +60,13 @@ pub async fn configure_semantic(
     config: SemanticConfig,
 ) -> Result<SemanticStatus, AppError> {
     let semantic = Arc::clone(&state.semantic);
-    tokio::task::spawn_blocking(move || configure_semantic_impl(&semantic, config))
+    let status = tokio::task::spawn_blocking(move || configure_semantic_impl(&semantic, config))
         .await
-        .map_err(|_| AppError::internal("Semantic configuration task panicked"))?
+        .map_err(|_| AppError::internal("Semantic configuration task panicked"))??;
+    if state.storage.backup_path().is_none() {
+        state.refresh_config_backup()?;
+    }
+    Ok(status)
 }
 
 #[tauri::command]

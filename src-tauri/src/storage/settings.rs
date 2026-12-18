@@ -1,11 +1,46 @@
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::dto::Settings;
+use crate::dto::{SemanticConfig, Settings};
 use crate::error::AppError;
 
 const KEY_SHORTCUT: &str = "shortcut";
 const KEY_LOCATE_ENABLED: &str = "locate_enabled";
 pub const KEY_SCANNING_PAUSED_REASON: &str = "scanning_paused_reason";
+pub const KEY_SEMANTIC_CONFIG: &str = "semantic_config";
+pub const KEY_CONFIG_BACKUP_STALE: &str = "config_backup_stale";
+
+pub fn get_semantic_config(conn: &Connection) -> Result<Option<SemanticConfig>, AppError> {
+    match get_setting(conn, KEY_SEMANTIC_CONFIG)? {
+        Some(json) => {
+            let parsed: SemanticConfig = serde_json::from_str(&json)?;
+            Ok(Some(parsed))
+        }
+        None => Ok(None),
+    }
+}
+
+pub fn set_semantic_config(conn: &Connection, config: &SemanticConfig) -> Result<(), AppError> {
+    let json = serde_json::to_string(config)?;
+    set_setting(conn, KEY_SEMANTIC_CONFIG, &json)
+}
+
+pub fn get_config_backup_stale(conn: &Connection) -> Result<bool, AppError> {
+    Ok(get_setting(conn, KEY_CONFIG_BACKUP_STALE)?
+        .map(|v| v == "true" || v == "1")
+        .unwrap_or(false))
+}
+
+pub fn set_config_backup_stale(conn: &Connection, stale: bool) -> Result<(), AppError> {
+    if stale {
+        set_setting(conn, KEY_CONFIG_BACKUP_STALE, "true")
+    } else {
+        conn.execute(
+            "DELETE FROM settings WHERE key = ?1",
+            params![KEY_CONFIG_BACKUP_STALE],
+        )?;
+        Ok(())
+    }
+}
 
 pub fn get_scanning_paused_reason(conn: &Connection) -> Result<Option<String>, AppError> {
     Ok(get_setting(conn, KEY_SCANNING_PAUSED_REASON)?

@@ -1,8 +1,8 @@
 # XMapSeek v1.0 波次任务拆解（CHG-001 · tasks.md）
 
-> 依据：`changes/CHG-001/design.md`（终稿，IPC `xms.ipc 1.0.0`）与 `C:\harness\docs\standards\architecture-gate.md`。
+> 依据：`changes/CHG-001/design.md`（终稿，IPC `xms.ipc 1.0.0`）与工程架构门禁规范。
 > 原则：严格沿用 design.md 第 0 节的 4 个高内聚波次；波内按依赖串行，波间按出口门禁推进；契约冻结后前后端双线并行。
-> 本文只拆任务、文件域、依赖与验收命令，不重复设计结论；不写前端视觉排版、栏数、色板或控件形态。前端视觉唯一输入为 `C:\harness\docs\standards\frontend-gate.md` 与 `docs/design-*.md`。
+> 本文只拆任务、文件域、依赖与验收命令，不重复设计结论；不写前端视觉排版、栏数、色板或控件形态。前端视觉唯一输入为前端视觉门禁规范与 `docs/design-*.md`。
 
 ## 0. 执行约定
 

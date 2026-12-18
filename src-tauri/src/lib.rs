@@ -26,7 +26,7 @@ use tracing_subscriber::fmt::MakeWriter;
 use crate::desktop::locate::LocateCoordinator;
 use crate::dto::{
     AppNotificationEvent, ExclusionKind, FilesChangedEvent, Id, IndexingProgressEvent,
-    ModelDownloadProgressEvent, NotificationLevel, SemanticProgressEvent, Settings,
+    ModelDownloadProgressEvent, NotificationLevel, SemanticConfig, SemanticProgressEvent, Settings,
 };
 use crate::error::{AppError, ErrorCode};
 use crate::library::exclusion::{add_directory_checked, add_exclusion};
@@ -37,7 +37,10 @@ use crate::semantic::manager::{ManagerEventSink, SemanticManager};
 use crate::semantic::worker::SemanticEventSink;
 use crate::storage::directories::list_directories;
 use crate::storage::exclusions::list_exclusions;
-use crate::storage::settings::{get_scanning_paused_reason, set_scanning_paused_reason};
+use crate::storage::settings::{
+    get_config_backup_stale, get_scanning_paused_reason, get_semantic_config,
+    set_config_backup_stale, set_scanning_paused_reason, set_semantic_config,
+};
 use crate::storage::Storage;
 
 pub const DEFAULT_SHUTDOWN_DEADLINE: Duration = Duration::from_secs(3);
@@ -119,8 +122,8 @@ impl AppState {
         Ok(status)
     }
 
-    pub fn refresh_config_backup(&self) {
-        let _ = backup_user_config(&self.storage, &self.backup_path);
+    pub fn refresh_config_backup(&self) -> Result<(), AppError> {
+        backup_user_config(&self.storage, &self.backup_path)
     }
 
     pub fn shutdown_once(&self, deadline: Duration) -> ShutdownReport {
@@ -137,7 +140,21 @@ impl AppState {
         if let Ok(mut lc) = self.lifecycle.lock() {
             lc.begin_quit();
         }
-        self.refresh_config_backup();
+        let paused = self
+            .storage
+            .read(get_scanning_paused_reason)
+            .ok()
+            .flatten()
+            .is_some();
+        if !paused {
+            if let Err(err) = self.refresh_config_backup() {
+                tracing::warn!(
+                    stage = "shutdown",
+                    error = %err.message,
+                    "failed to refresh config backup during shutdown"
+                );
+            }
+        }
         graceful_shutdown_with_deadline(
             &self.watcher,
             &self.semantic,
@@ -892,54 +909,101 @@ pub struct UserConfigBackup {
     pub settings: Settings,
     pub directories: Vec<BackupDirectory>,
     pub exclusions: Vec<BackupExclusion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_config: Option<SemanticConfig>,
 }
 
-/// Persists non-secret user configuration (directories, exclusions, settings) for corruption recovery (`design.md §4.5`).
-pub fn backup_user_config(storage: &Storage, backup_path: &Path) -> Result<(), AppError> {
-    let (settings, dirs, exclusions) = storage.read(|conn| {
-        let settings = crate::storage::settings::get_settings(conn)?;
-        let dirs = list_directories(conn)?;
-        let exs = list_exclusions(conn, None)?;
-        Ok((settings, dirs, exs))
-    })?;
+pub fn backup_stale_marker_path(backup_path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.stale", backup_path.display()))
+}
 
-    let dir_map: HashMap<Id, String> = dirs.iter().map(|d| (d.id, d.path.clone())).collect();
-    let backup = UserConfigBackup {
-        version: 1,
-        settings,
-        directories: dirs
-            .into_iter()
-            .map(|d| BackupDirectory {
-                path: d.path,
-                alias: d.alias,
-                enabled: d.enabled,
-            })
-            .collect(),
-        exclusions: exclusions
-            .into_iter()
-            .filter_map(|e| {
-                dir_map.get(&e.dir_id).map(|dir_path| BackupExclusion {
-                    dir_path: dir_path.clone(),
-                    kind: e.kind,
-                    rel_path: e.rel_path,
-                })
-            })
-            .collect(),
-    };
-
-    if let Some(parent) = backup_path.parent() {
+fn mark_config_backup_stale(storage: &Storage, backup_path: &Path) {
+    let stale_path = backup_stale_marker_path(backup_path);
+    if let Some(parent) = stale_path.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
+            let _ = std::fs::create_dir_all(parent);
         }
     }
-    let tmp = backup_path.with_extension("json.part");
-    let json = serde_json::to_string_pretty(&backup)?;
-    std::fs::write(&tmp, json)?;
-    if backup_path.exists() {
+    if std::fs::write(&stale_path, b"stale\n").is_err() && backup_path.is_file() {
         let _ = std::fs::remove_file(backup_path);
     }
-    std::fs::rename(&tmp, backup_path)?;
-    Ok(())
+    let _ = storage.write(|conn| set_config_backup_stale(conn, true));
+}
+
+/// Persists non-secret user configuration (directories, exclusions, settings, semantic config) for corruption recovery (`design.md §4.5`).
+pub fn backup_user_config(storage: &Storage, backup_path: &Path) -> Result<(), AppError> {
+    let _guard = storage.lock_backup()?;
+    let tmp = PathBuf::from(format!("{}.part", backup_path.display()));
+    let stale_path = backup_stale_marker_path(backup_path);
+
+    let res: Result<(), AppError> = (|| {
+        let (settings, semantic_config, dirs, exclusions) = storage.read(|conn| {
+            let settings = crate::storage::settings::get_settings(conn)?;
+            let semantic_config = get_semantic_config(conn)?;
+            let dirs = list_directories(conn)?;
+            let exs = list_exclusions(conn, None)?;
+            Ok((settings, semantic_config, dirs, exs))
+        })?;
+
+        let dir_map: HashMap<Id, String> = dirs.iter().map(|d| (d.id, d.path.clone())).collect();
+        let backup = UserConfigBackup {
+            version: 1,
+            settings,
+            directories: dirs
+                .into_iter()
+                .map(|d| BackupDirectory {
+                    path: d.path,
+                    alias: d.alias,
+                    enabled: d.enabled,
+                })
+                .collect(),
+            exclusions: exclusions
+                .into_iter()
+                .filter_map(|e| {
+                    dir_map.get(&e.dir_id).map(|dir_path| BackupExclusion {
+                        dir_path: dir_path.clone(),
+                        kind: e.kind,
+                        rel_path: e.rel_path,
+                    })
+                })
+                .collect(),
+            semantic_config,
+        };
+
+        if let Some(parent) = backup_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let json = serde_json::to_string_pretty(&backup)?;
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(json.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        if storage.should_fail_backup_write_for_test() {
+            return Err(AppError::from(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Simulated config backup write failure",
+            )));
+        }
+        std::fs::rename(&tmp, backup_path)?;
+        if stale_path.exists() {
+            std::fs::remove_file(&stale_path)?;
+        }
+        Ok(())
+    })();
+
+    match res {
+        Ok(()) => {
+            let _ = storage.write(|conn| set_config_backup_stale(conn, false));
+            Ok(())
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp);
+            mark_config_backup_stale(storage, backup_path);
+            Err(err)
+        }
+    }
 }
 
 pub struct RecoveryOpenResult {
@@ -1015,13 +1079,19 @@ pub fn open_storage_with_recovery(
 ) -> Result<RecoveryOpenResult, AppError> {
     if !db_path.exists() || has_valid_sqlite_header(db_path) {
         match Storage::open(db_path) {
-            Ok(storage) => match check_db_integrity(&storage) {
+            Ok(mut storage) => match check_db_integrity(&storage) {
                 Ok(()) => {
+                    storage.set_backup_path(backup_path);
                     let persisted_paused = storage
                         .read(get_scanning_paused_reason)
                         .ok()
                         .flatten()
                         .is_some();
+                    let backup_stale = storage.read(get_config_backup_stale).ok().unwrap_or(false)
+                        || backup_stale_marker_path(backup_path).exists();
+                    if !persisted_paused && backup_stale {
+                        let _ = backup_user_config(&storage, backup_path);
+                    }
                     if persisted_paused {
                         if let Some(s) = sink {
                             s.emit_app_notification(AppNotificationEvent {
@@ -1050,10 +1120,15 @@ pub fn open_storage_with_recovery(
     }
 
     let quarantine = quarantine_corrupt_db(db_path)?;
-    let storage = Storage::open(db_path)?;
-    let mut scanning_paused = false;
+    let mut storage = Storage::open(db_path)?;
+    storage.set_backup_path(backup_path);
+    let stale_path = backup_stale_marker_path(backup_path);
+    let backup_is_stale = stale_path.exists();
+    let mut scanning_paused = backup_is_stale;
 
-    if backup_path.exists() {
+    if !backup_path.exists() {
+        scanning_paused = true;
+    } else {
         match std::fs::read_to_string(backup_path)
             .ok()
             .and_then(|raw| serde_json::from_str::<UserConfigBackup>(&raw).ok())
@@ -1062,19 +1137,32 @@ pub fn open_storage_with_recovery(
                 let mut restored_dirs: HashMap<String, Id> = HashMap::new();
                 storage.write(|conn| {
                     crate::storage::settings::update_settings(conn, &backup.settings)?;
+                    if !backup_is_stale {
+                        if let Some(ref sem_cfg) = backup.semantic_config {
+                            set_semantic_config(conn, sem_cfg)?;
+                        }
+                    }
                     for dir in &backup.directories {
                         if Path::new(&dir.path).exists() {
-                            if let Ok((d, _)) =
-                                add_directory_checked(conn, &dir.path, dir.alias.as_deref())
-                            {
-                                if !dir.enabled {
-                                    let _ = crate::storage::directories::set_directory_enabled(
-                                        conn, d.id, false,
-                                    );
+                            match add_directory_checked(conn, &dir.path, dir.alias.as_deref()) {
+                                Ok((d, _)) => {
+                                    if !dir.enabled
+                                        && crate::storage::directories::set_directory_enabled(
+                                            conn, d.id, false,
+                                        )
+                                        .is_err()
+                                    {
+                                        scanning_paused = true;
+                                    }
+                                    restored_dirs.insert(dir.path.clone(), d.id);
+                                    restored_dirs.insert(d.path.clone(), d.id);
                                 }
-                                restored_dirs.insert(dir.path.clone(), d.id);
-                                restored_dirs.insert(d.path.clone(), d.id);
+                                Err(_) => {
+                                    scanning_paused = true;
+                                }
                             }
+                        } else {
+                            scanning_paused = true;
                         }
                     }
                     // Restore exclusions BEFORE any scan/outbound runs.
@@ -1083,6 +1171,8 @@ pub fn open_storage_with_recovery(
                             if add_exclusion(conn, dir_id, ex.kind, &ex.rel_path).is_err() {
                                 scanning_paused = true;
                             }
+                        } else {
+                            scanning_paused = true;
                         }
                     }
                     Ok(())
@@ -1353,7 +1443,15 @@ pub fn run() {
             let recovery =
                 open_storage_with_recovery(&db_path, &backup_path, Some(event_sink.as_ref()))?;
             let storage = recovery.storage;
-            let _ = backup_user_config(&storage, &backup_path);
+            if !recovery.scanning_paused_for_confirmation {
+                if let Err(err) = storage.refresh_config_backup() {
+                    tracing::warn!(
+                        stage = "startup",
+                        error = %err.message,
+                        "failed to refresh initial config backup"
+                    );
+                }
+            }
 
             let semantic = Arc::new(SemanticManager::new(
                 storage.clone(),

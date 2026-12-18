@@ -11,6 +11,7 @@ pub mod settings;
 pub mod topics;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
@@ -24,6 +25,9 @@ use crate::error::{AppError, ErrorCode};
 pub struct Storage {
     writer: Arc<Mutex<Connection>>,
     db_path: Option<PathBuf>,
+    backup_path: Option<PathBuf>,
+    backup_lock: Arc<Mutex<()>>,
+    fail_backup_write_for_test: Arc<AtomicBool>,
 }
 
 impl Storage {
@@ -40,6 +44,9 @@ impl Storage {
         Ok(Self {
             writer: Arc::new(Mutex::new(conn)),
             db_path: Some(path.to_path_buf()),
+            backup_path: None,
+            backup_lock: Arc::new(Mutex::new(())),
+            fail_backup_write_for_test: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -51,7 +58,45 @@ impl Storage {
         Ok(Self {
             writer: Arc::new(Mutex::new(conn)),
             db_path: None,
+            backup_path: None,
+            backup_lock: Arc::new(Mutex::new(())),
+            fail_backup_write_for_test: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    pub fn with_backup_path(mut self, backup_path: impl Into<PathBuf>) -> Self {
+        self.backup_path = Some(backup_path.into());
+        self
+    }
+
+    pub fn set_backup_path(&mut self, backup_path: impl Into<PathBuf>) {
+        self.backup_path = Some(backup_path.into());
+    }
+
+    pub fn backup_path(&self) -> Option<&Path> {
+        self.backup_path.as_deref()
+    }
+
+    pub fn lock_backup(&self) -> Result<MutexGuard<'_, ()>, AppError> {
+        self.backup_lock
+            .lock()
+            .map_err(|_| AppError::internal("Backup mutex poisoned"))
+    }
+
+    pub fn set_fail_backup_write_for_test(&self, fail: bool) {
+        self.fail_backup_write_for_test
+            .store(fail, Ordering::SeqCst);
+    }
+
+    pub fn should_fail_backup_write_for_test(&self) -> bool {
+        self.fail_backup_write_for_test.load(Ordering::SeqCst)
+    }
+
+    pub fn refresh_config_backup(&self) -> Result<(), AppError> {
+        if let Some(ref backup_path) = self.backup_path {
+            crate::backup_user_config(self, backup_path)?;
+        }
+        Ok(())
     }
 
     /// Opens an independent read-only connection for concurrent WAL reads.

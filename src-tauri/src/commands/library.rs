@@ -38,6 +38,7 @@ pub fn add_directory_impl(
     let (dir, newly_created) =
         storage.write(|conn| exclusion::add_directory_checked(conn, &path, alias.as_deref()))?;
     if newly_created {
+        storage.refresh_config_backup()?;
         if let Some(w) = watcher {
             let w_bg = Arc::clone(w);
             let dir_id = dir.id;
@@ -59,10 +60,11 @@ pub fn remove_directory_impl(
     if let Some(w) = watcher {
         w.unwatch_directory(dir_id);
     }
-    storage.write(|conn| {
-        directories::delete_directory(conn, dir_id)?;
-        Ok(())
-    })
+    let deleted = storage.write(|conn| directories::delete_directory(conn, dir_id))?;
+    if deleted {
+        storage.refresh_config_backup()?;
+    }
+    Ok(())
 }
 
 pub fn toggle_directory_impl(
@@ -78,6 +80,7 @@ pub fn toggle_directory_impl(
     if !found {
         return Err(AppError::not_found("Directory not found"));
     }
+    storage.refresh_config_backup()?;
     if let Some(w) = watcher {
         if enabled {
             let w_bg = Arc::clone(w);
@@ -99,7 +102,14 @@ pub fn rescan_directory_impl(
     dir_id: Id,
 ) -> Result<(), AppError> {
     if dir_id == 0 {
+        let prev_paused_reason = storage.read(get_scanning_paused_reason)?;
         storage.write(|conn| set_scanning_paused_reason(conn, None))?;
+        if let Err(err) = storage.refresh_config_backup() {
+            if let Some(reason) = prev_paused_reason {
+                let _ = storage.write(|conn| set_scanning_paused_reason(conn, Some(&reason)));
+            }
+            return Err(err);
+        }
         if let Some(w) = watcher {
             let w_bg = Arc::clone(w);
             std::thread::spawn(move || {
@@ -164,6 +174,7 @@ pub fn add_exclusion_impl(
             });
         }
     }
+    storage.refresh_config_backup()?;
     Ok(change.exclusion)
 }
 
@@ -184,6 +195,7 @@ pub fn remove_exclusion_impl(
                 });
             }
         }
+        storage.refresh_config_backup()?;
     }
     Ok(())
 }
@@ -199,12 +211,20 @@ pub fn add_directory(
     path: String,
     alias: Option<String>,
 ) -> Result<Directory, AppError> {
-    add_directory_impl(&state.storage, Some(&state.watcher), path, alias)
+    let dir = add_directory_impl(&state.storage, Some(&state.watcher), path, alias)?;
+    if state.storage.backup_path().is_none() {
+        state.refresh_config_backup()?;
+    }
+    Ok(dir)
 }
 
 #[tauri::command]
 pub fn remove_directory(state: State<'_, AppState>, dir_id: Id) -> Result<(), AppError> {
-    remove_directory_impl(&state.storage, Some(&state.watcher), dir_id)
+    remove_directory_impl(&state.storage, Some(&state.watcher), dir_id)?;
+    if state.storage.backup_path().is_none() {
+        state.refresh_config_backup()?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -213,14 +233,18 @@ pub fn toggle_directory(
     dir_id: Id,
     enabled: bool,
 ) -> Result<(), AppError> {
-    toggle_directory_impl(&state.storage, Some(&state.watcher), dir_id, enabled)
+    toggle_directory_impl(&state.storage, Some(&state.watcher), dir_id, enabled)?;
+    if state.storage.backup_path().is_none() {
+        state.refresh_config_backup()?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
 pub fn rescan_directory(state: State<'_, AppState>, dir_id: Id) -> Result<(), AppError> {
     rescan_directory_impl(&state.storage, Some(&state.watcher), dir_id)?;
-    if dir_id == 0 {
-        state.refresh_config_backup();
+    if dir_id == 0 && state.storage.backup_path().is_none() {
+        state.refresh_config_backup()?;
     }
     Ok(())
 }
@@ -248,13 +272,17 @@ pub fn add_exclusion(
     kind: ExclusionKind,
     rel_path: String,
 ) -> Result<Exclusion, AppError> {
-    add_exclusion_impl(
+    let ex = add_exclusion_impl(
         &state.storage,
         Some(state.event_sink.as_ref()),
         dir_id,
         kind,
         rel_path,
-    )
+    )?;
+    if state.storage.backup_path().is_none() {
+        state.refresh_config_backup()?;
+    }
+    Ok(ex)
 }
 
 #[tauri::command]
@@ -263,7 +291,11 @@ pub fn remove_exclusion(state: State<'_, AppState>, exclusion_id: Id) -> Result<
         &state.storage,
         Some(state.event_sink.as_ref()),
         exclusion_id,
-    )
+    )?;
+    if state.storage.backup_path().is_none() {
+        state.refresh_config_backup()?;
+    }
+    Ok(())
 }
 
 #[tauri::command]

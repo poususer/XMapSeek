@@ -6,15 +6,18 @@ use std::time::Duration;
 use fixtures::{temp_workspace, write_xmind_file, FixtureTopic};
 use rusqlite::Connection;
 use xmapseek_lib::commands::library::{
-    add_directory_impl, add_exclusion_impl, rescan_directory_impl, toggle_directory_impl,
+    add_directory_impl, add_exclusion_impl, remove_exclusion_impl, rescan_directory_impl,
+    toggle_directory_impl,
 };
 use xmapseek_lib::commands::search::search_with_semantic_impl;
 use xmapseek_lib::commands::semantic::configure_semantic_impl;
+use xmapseek_lib::commands::system::update_settings_impl;
 use xmapseek_lib::commands::tree::get_local_tree_impl;
 use xmapseek_lib::desktop::keystore::MemoryKeystore;
 use xmapseek_lib::dto::{
     AppNotificationEvent, ExclusionKind, FilesChangedEvent, IndexingProgressEvent, IndexingState,
-    NotificationLevel, SearchMode, SearchRequest, SemanticConfig, SemanticProvider, Settings,
+    ModelTier, NotificationLevel, SearchMode, SearchRequest, SemanticConfig, SemanticProvider,
+    Settings,
 };
 use xmapseek_lib::error::{AppError, ErrorCode};
 use xmapseek_lib::library::exclusion::add_directory_checked;
@@ -34,9 +37,12 @@ use xmapseek_lib::storage::embeddings::count_vector_coverage;
 use xmapseek_lib::storage::exclusions::list_exclusions;
 use xmapseek_lib::storage::files::list_files_by_dir;
 use xmapseek_lib::storage::schema::{configure_connection, migrate, user_version};
-use xmapseek_lib::storage::settings::get_scanning_paused_reason;
+use xmapseek_lib::storage::settings::{get_scanning_paused_reason, get_semantic_config};
 use xmapseek_lib::storage::Storage;
-use xmapseek_lib::{backup_user_config, open_storage_with_recovery, StartupNoticeBuffer};
+use xmapseek_lib::{
+    backup_stale_marker_path, backup_user_config, open_storage_with_recovery, HotkeyCoordinator,
+    MemoryHotkeyBackend, StartupNoticeBuffer,
+};
 
 #[derive(Default)]
 struct CaptureSink {
@@ -526,6 +532,387 @@ fn gate_g10_paused_gate_blocks_single_dir_ops_and_startup_notices_survive_polls(
         assert!(
             std::time::Instant::now() < deadline,
             "directory was not scanned after global confirm resume"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    watcher.shutdown();
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn gate_g10_command_mutations_sync_backup_and_preserve_exclusions_on_recovery() {
+    let ws = temp_workspace("xms_g10_cmd_backup_sync");
+    let maps_a = ws.join("maps_a");
+    let maps_b = ws.join("maps_b");
+    write_xmind_file(
+        &maps_a.join("public/visible.xmind"),
+        &[("s1", "Main", FixtureTopic::simple("v1", "VisibleTopic"))],
+    );
+    write_xmind_file(
+        &maps_a.join("secret/hidden.xmind"),
+        &[("s1", "Main", FixtureTopic::simple("h1", "PrivateTopic"))],
+    );
+    write_xmind_file(
+        &maps_a.join("temp_ex/temp.xmind"),
+        &[("s1", "Main", FixtureTopic::simple("t1", "TempTopic"))],
+    );
+    write_xmind_file(
+        &maps_b.join("b.xmind"),
+        &[("s1", "Main", FixtureTopic::simple("b1", "DisabledDirTopic"))],
+    );
+
+    let db_path = ws.join("cmd_sync.db");
+    let backup_path = ws.join("cmd_sync.config-backup.json");
+    let sink = Arc::new(CaptureSink::default());
+
+    {
+        let opened =
+            open_storage_with_recovery(&db_path, &backup_path, Some(sink.as_ref())).unwrap();
+        assert!(!opened.recovered_from_corruption);
+        let storage = opened.storage;
+
+        let watcher = Arc::new(
+            LibraryWatcher::start(
+                storage.clone(),
+                WatcherConfig {
+                    debounce_ms: 80,
+                    max_dirty_paths: 16,
+                    scanner: ScannerConfig {
+                        sharing_retry_delays_ms: [10, 20, 30],
+                    },
+                },
+                Arc::clone(&sink) as Arc<dyn EventSink>,
+            )
+            .unwrap(),
+        );
+
+        let hk = HotkeyCoordinator::new(Arc::new(MemoryHotkeyBackend::new()));
+        hk.init_startup("Alt+Space", None).unwrap();
+        update_settings_impl(
+            &storage,
+            &hk,
+            Settings {
+                shortcut: "Ctrl+Alt+K".into(),
+                locate_enabled: true,
+            },
+        )
+        .unwrap();
+
+        let mgr = SemanticManager::with_dependencies(
+            storage.clone(),
+            ws.join("models"),
+            ModelManifest::load_embedded().unwrap(),
+            Arc::new(MemoryKeystore::new()),
+            Arc::new(NoopManagerSink),
+            WorkerConfig::default(),
+            DownloadConfig::default(),
+        )
+        .unwrap();
+        configure_semantic_impl(
+            &mgr,
+            SemanticConfig {
+                provider: SemanticProvider::Onnx,
+                onnx_tier: Some(ModelTier::Precise),
+                base_url: None,
+                model: None,
+                cloud_consent: None,
+            },
+        )
+        .unwrap();
+
+        let dir_a = add_directory_impl(
+            &storage,
+            Some(&watcher),
+            maps_a.to_str().unwrap().to_string(),
+            Some("Alpha".into()),
+        )
+        .unwrap();
+        let dir_b = add_directory_impl(
+            &storage,
+            Some(&watcher),
+            maps_b.to_str().unwrap().to_string(),
+            Some("Beta".into()),
+        )
+        .unwrap();
+        toggle_directory_impl(&storage, Some(&watcher), dir_b.id, false).unwrap();
+
+        add_exclusion_impl(
+            &storage,
+            Some(sink.as_ref()),
+            dir_a.id,
+            ExclusionKind::Dir,
+            "secret".into(),
+        )
+        .unwrap();
+        let temp_ex = add_exclusion_impl(
+            &storage,
+            Some(sink.as_ref()),
+            dir_a.id,
+            ExclusionKind::Dir,
+            "temp_ex".into(),
+        )
+        .unwrap();
+        remove_exclusion_impl(&storage, Some(sink.as_ref()), temp_ex.id).unwrap();
+
+        assert!(
+            backup_path.exists(),
+            "backup file must be created automatically by real command paths"
+        );
+        assert!(!backup_stale_marker_path(&backup_path).exists());
+
+        mgr.shutdown();
+        watcher.shutdown();
+    }
+
+    // Corrupt DB and verify startup recovery restores every command mutation faithfully without regression.
+    std::fs::write(&db_path, b"CORRUPT_DB_AFTER_REAL_COMMANDS").unwrap();
+    let recovered =
+        open_storage_with_recovery(&db_path, &backup_path, Some(sink.as_ref())).unwrap();
+    assert!(recovered.recovered_from_corruption);
+    assert!(!recovered.scanning_paused_for_confirmation);
+
+    let settings = recovered.storage.get_settings().unwrap();
+    assert_eq!(settings.shortcut, "Ctrl+Alt+K");
+    assert!(settings.locate_enabled);
+
+    let sem_cfg = recovered
+        .storage
+        .read(get_semantic_config)
+        .unwrap()
+        .expect("semantic config must be restored");
+    assert_eq!(sem_cfg.provider, SemanticProvider::Onnx);
+    assert_eq!(sem_cfg.onnx_tier, Some(ModelTier::Precise));
+
+    let dirs = recovered.storage.read(list_directories).unwrap();
+    assert_eq!(dirs.len(), 2);
+    let dir_a = dirs
+        .iter()
+        .find(|d| d.alias.as_deref() == Some("Alpha"))
+        .unwrap();
+    let dir_b = dirs
+        .iter()
+        .find(|d| d.alias.as_deref() == Some("Beta"))
+        .unwrap();
+    assert!(dir_a.enabled);
+    assert!(!dir_b.enabled);
+
+    let exs = recovered
+        .storage
+        .read(|conn| list_exclusions(conn, Some(dir_a.id)))
+        .unwrap();
+    assert_eq!(exs.len(), 1);
+    assert_eq!(exs[0].rel_path, "secret");
+
+    scan_directory(
+        &recovered.storage,
+        dir_a.id,
+        &ScannerConfig::default(),
+        None,
+    )
+    .unwrap();
+    let files = recovered
+        .storage
+        .read(|conn| list_files_by_dir(conn, dir_a.id))
+        .unwrap();
+    let hidden = files
+        .iter()
+        .find(|f| f.rel_path == "secret/hidden.xmind")
+        .unwrap();
+    let visible = files
+        .iter()
+        .find(|f| f.rel_path == "public/visible.xmind")
+        .unwrap();
+    assert!(hidden.excluded);
+    assert!(!visible.excluded);
+    assert_eq!(
+        get_local_tree_impl(&recovered.storage, hidden.id, "h1", None)
+            .unwrap_err()
+            .code,
+        ErrorCode::NotFound
+    );
+    assert!(get_local_tree_impl(&recovered.storage, visible.id, "v1", None).is_ok());
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn gate_g10_backup_write_failure_marks_stale_and_blocks_silent_recovery() {
+    let ws = temp_workspace("xms_g10_stale_backup_gate");
+    let maps = ws.join("maps");
+    write_xmind_file(
+        &maps.join("public/visible.xmind"),
+        &[("s1", "Main", FixtureTopic::simple("v1", "VisibleTopic"))],
+    );
+    write_xmind_file(
+        &maps.join("secret/hidden.xmind"),
+        &[("s1", "Main", FixtureTopic::simple("h1", "PrivateTopic"))],
+    );
+
+    let db_path = ws.join("stale.db");
+    let backup_path = ws.join("stale.config-backup.json");
+    let sink = Arc::new(CaptureSink::default());
+
+    let dir_id = {
+        let opened =
+            open_storage_with_recovery(&db_path, &backup_path, Some(sink.as_ref())).unwrap();
+        let storage = opened.storage;
+
+        let dir =
+            add_directory_impl(&storage, None, maps.to_str().unwrap().to_string(), None).unwrap();
+        assert!(backup_path.exists());
+
+        // Simulate atomic backup failure when adding a new exclusion (e.g. disk full / read-only target).
+        storage.set_fail_backup_write_for_test(true);
+        let err = add_exclusion_impl(
+            &storage,
+            Some(sink.as_ref()),
+            dir.id,
+            ExclusionKind::Dir,
+            "secret".into(),
+        )
+        .unwrap_err();
+        assert!(!err.message.is_empty());
+        assert!(
+            backup_stale_marker_path(&backup_path).exists(),
+            "stale marker must be persisted when backup refresh fails"
+        );
+        dir.id
+    };
+
+    // Crash + DB corruption: recovery MUST NOT silently resume with the stale backup missing "secret".
+    std::fs::write(&db_path, b"CORRUPT_DB_WITH_STALE_BACKUP").unwrap();
+    let recovered =
+        open_storage_with_recovery(&db_path, &backup_path, Some(sink.as_ref())).unwrap();
+    assert!(recovered.recovered_from_corruption);
+    assert!(recovered.scanning_paused_for_confirmation);
+    assert!(recovered
+        .storage
+        .read(get_scanning_paused_reason)
+        .unwrap()
+        .is_some());
+    assert!(sink
+        .notifications
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|n| n.code == "SCANNING_PAUSED"));
+
+    let watcher = Arc::new(
+        LibraryWatcher::start(
+            recovered.storage.clone(),
+            WatcherConfig {
+                debounce_ms: 80,
+                max_dirty_paths: 16,
+                scanner: ScannerConfig {
+                    sharing_retry_delays_ms: [10, 20, 30],
+                },
+            },
+            Arc::clone(&sink) as Arc<dyn EventSink>,
+        )
+        .unwrap(),
+    );
+    watcher.start_all_with_reporting();
+    assert!(recovered
+        .storage
+        .read(|conn| list_files_by_dir(conn, dir_id))
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        rescan_directory_impl(&recovered.storage, Some(&watcher), dir_id)
+            .unwrap_err()
+            .code,
+        ErrorCode::Busy
+    );
+
+    // Also verify real OS permission failure on Windows (read-only backup file) produces identical protection.
+    #[cfg(windows)]
+    {
+        let ws_ro = temp_workspace("xms_g10_ro_backup_win");
+        let maps_ro = ws_ro.join("maps");
+        write_xmind_file(
+            &maps_ro.join("secret/hidden.xmind"),
+            &[("s1", "Main", FixtureTopic::simple("h1", "WinSecret"))],
+        );
+        let db_ro = ws_ro.join("ro.db");
+        let backup_ro = ws_ro.join("ro.config-backup.json");
+        {
+            let opened = open_storage_with_recovery(&db_ro, &backup_ro, None).unwrap();
+            let dir = add_directory_impl(
+                &opened.storage,
+                None,
+                maps_ro.to_str().unwrap().to_string(),
+                None,
+            )
+            .unwrap();
+            let orig_perms = std::fs::metadata(&backup_ro).unwrap().permissions();
+            let mut ro_perms = orig_perms.clone();
+            ro_perms.set_readonly(true);
+            std::fs::set_permissions(&backup_ro, ro_perms).unwrap();
+
+            assert!(add_exclusion_impl(
+                &opened.storage,
+                None,
+                dir.id,
+                ExclusionKind::Dir,
+                "secret".into(),
+            )
+            .is_err());
+            assert!(backup_stale_marker_path(&backup_ro).exists());
+            std::fs::set_permissions(&backup_ro, orig_perms).unwrap();
+        }
+        std::fs::write(&db_ro, b"CORRUPT_WIN_RO").unwrap();
+        let rec_ro = open_storage_with_recovery(&db_ro, &backup_ro, None).unwrap();
+        assert!(rec_ro.scanning_paused_for_confirmation);
+
+        let _ = std::fs::remove_dir_all(&ws_ro);
+    }
+
+    let recovered_dirs = recovered.storage.read(list_directories).unwrap();
+    assert_eq!(recovered_dirs.len(), 1);
+    let recovered_dir_id = recovered_dirs[0].id;
+    assert_eq!(recovered_dir_id, dir_id);
+    assert!(backup_stale_marker_path(&backup_path).exists());
+
+    // Re-add missing exclusion and confirm recovery -> clears stale marker and safely resumes scanning.
+    add_exclusion_impl(
+        &recovered.storage,
+        Some(sink.as_ref()),
+        recovered_dir_id,
+        ExclusionKind::Dir,
+        "secret".into(),
+    )
+    .unwrap();
+    rescan_directory_impl(&recovered.storage, Some(&watcher), 0).unwrap();
+    assert!(!backup_stale_marker_path(&backup_path).exists());
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let st = watcher.indexing_status().unwrap();
+        let files = recovered
+            .storage
+            .read(|conn| list_files_by_dir(conn, recovered_dir_id))
+            .unwrap();
+        if st.paused_reason.is_none() && st.state == IndexingState::Idle && files.len() == 2 {
+            assert!(
+                files
+                    .iter()
+                    .find(|f| f.rel_path == "secret/hidden.xmind")
+                    .unwrap()
+                    .excluded
+            );
+            assert!(
+                !files
+                    .iter()
+                    .find(|f| f.rel_path == "public/visible.xmind")
+                    .unwrap()
+                    .excluded
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "confirmed resume after stale backup recovery did not finish: status={st:?}"
         );
         std::thread::sleep(Duration::from_millis(20));
     }

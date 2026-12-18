@@ -2,8 +2,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use serde::{Deserialize, Serialize};
-
 use tokio::sync::Notify;
 
 use crate::desktop::keystore::{Keystore, OsKeyringStore};
@@ -29,44 +27,8 @@ use crate::storage::embeddings::count_vector_coverage;
 use crate::storage::model_registry::{
     get_active_model, set_active_model, upsert_model, UpsertModelInput,
 };
-use crate::storage::settings::{get_setting, set_setting};
+use crate::storage::settings::{get_semantic_config, set_semantic_config};
 use crate::storage::Storage;
-
-const KEY_SEMANTIC_CONFIG: &str = "semantic_config";
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PersistedSemanticConfig {
-    provider: SemanticProvider,
-    onnx_tier: Option<ModelTier>,
-    base_url: Option<String>,
-    model: Option<String>,
-    cloud_consent: Option<bool>,
-}
-
-impl From<&SemanticConfig> for PersistedSemanticConfig {
-    fn from(c: &SemanticConfig) -> Self {
-        Self {
-            provider: c.provider,
-            onnx_tier: c.onnx_tier,
-            base_url: c.base_url.clone(),
-            model: c.model.clone(),
-            cloud_consent: c.cloud_consent,
-        }
-    }
-}
-
-impl From<PersistedSemanticConfig> for SemanticConfig {
-    fn from(p: PersistedSemanticConfig) -> Self {
-        Self {
-            provider: p.provider,
-            onnx_tier: p.onnx_tier,
-            base_url: p.base_url,
-            model: p.model,
-            cloud_consent: p.cloud_consent,
-        }
-    }
-}
 
 pub trait ManagerEventSink:
     SemanticEventSink + DownloadProgressSink + Send + Sync + 'static
@@ -239,6 +201,10 @@ impl SemanticManager {
         // Restore persisted provider without failing startup if a model isn't downloaded yet.
         let _ = mgr.apply_config_internal(initial_config, false);
         Ok(mgr)
+    }
+
+    pub fn storage(&self) -> &Storage {
+        &self.storage
     }
 
     pub fn query_gate(&self) -> &QueryActivityGate {
@@ -893,20 +859,11 @@ impl Drop for ResetBoolOnDrop<'_> {
 }
 
 fn load_persisted_config(storage: &Storage) -> Result<Option<SemanticConfig>, AppError> {
-    let raw = storage.read(|conn| get_setting(conn, KEY_SEMANTIC_CONFIG))?;
-    match raw {
-        Some(json) => {
-            let parsed: PersistedSemanticConfig = serde_json::from_str(&json)?;
-            Ok(Some(parsed.into()))
-        }
-        None => Ok(None),
-    }
+    storage.read(get_semantic_config)
 }
 
 fn persist_config_tx(conn: &rusqlite::Connection, config: &SemanticConfig) -> Result<(), AppError> {
-    let persisted = PersistedSemanticConfig::from(config);
-    let json = serde_json::to_string(&persisted)?;
-    set_setting(conn, KEY_SEMANTIC_CONFIG, &json)
+    set_semantic_config(conn, config)
 }
 
 fn fs_ensure_dir(dir: &Path) -> Result<(), AppError> {
