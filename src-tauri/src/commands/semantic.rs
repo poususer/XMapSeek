@@ -17,9 +17,9 @@ pub fn configure_semantic_impl(
     semantic: &SemanticManager,
     config: SemanticConfig,
 ) -> Result<SemanticStatus, AppError> {
-    let status = semantic.configure(config)?;
-    semantic.storage().refresh_config_backup()?;
-    Ok(status)
+    semantic
+        .storage()
+        .mutate_with_backup_guard(|| semantic.configure(config))
 }
 
 pub fn set_api_key_impl(semantic: &SemanticManager, secret: String) -> Result<(), AppError> {

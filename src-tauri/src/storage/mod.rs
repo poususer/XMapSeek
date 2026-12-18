@@ -28,6 +28,7 @@ pub struct Storage {
     backup_path: Option<PathBuf>,
     backup_lock: Arc<Mutex<()>>,
     fail_backup_write_for_test: Arc<AtomicBool>,
+    abort_before_backup_for_test: Arc<AtomicBool>,
 }
 
 impl Storage {
@@ -47,6 +48,7 @@ impl Storage {
             backup_path: None,
             backup_lock: Arc::new(Mutex::new(())),
             fail_backup_write_for_test: Arc::new(AtomicBool::new(false)),
+            abort_before_backup_for_test: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -61,6 +63,7 @@ impl Storage {
             backup_path: None,
             backup_lock: Arc::new(Mutex::new(())),
             fail_backup_write_for_test: Arc::new(AtomicBool::new(false)),
+            abort_before_backup_for_test: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -90,6 +93,45 @@ impl Storage {
 
     pub fn should_fail_backup_write_for_test(&self) -> bool {
         self.fail_backup_write_for_test.load(Ordering::SeqCst)
+    }
+
+    pub fn set_abort_before_backup_for_test(&self, abort: bool) {
+        self.abort_before_backup_for_test
+            .store(abort, Ordering::SeqCst);
+    }
+
+    pub fn should_abort_before_backup_for_test(&self) -> bool {
+        self.abort_before_backup_for_test.load(Ordering::SeqCst)
+    }
+
+    /// Serializes a configuration mutation with pre-write `.stale` persistence and atomic backup refresh.
+    pub fn mutate_with_backup_guard<T, F>(&self, f: F) -> Result<T, AppError>
+    where
+        F: FnOnce() -> Result<T, AppError>,
+    {
+        let Some(ref backup_path) = self.backup_path else {
+            return f();
+        };
+        let _guard = self.lock_backup()?;
+        let stale_existed_before = crate::backup_stale_marker_path(backup_path).exists();
+        crate::write_backup_stale_marker_synced(backup_path)?;
+        match f() {
+            Ok(val) => {
+                if self.should_abort_before_backup_for_test() {
+                    return Err(AppError::internal(
+                        "Simulated interruption after DB commit before backup refresh",
+                    ));
+                }
+                crate::backup_user_config_locked(self, backup_path)?;
+                Ok(val)
+            }
+            Err(db_err) => {
+                if !stale_existed_before && !self.should_abort_before_backup_for_test() {
+                    let _ = crate::backup_user_config_locked(self, backup_path);
+                }
+                Err(db_err)
+            }
+        }
     }
 
     pub fn refresh_config_backup(&self) -> Result<(), AppError> {

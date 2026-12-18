@@ -19,9 +19,7 @@ pub fn update_settings_impl(
     settings: Settings,
 ) -> Result<Settings, AppError> {
     validate_settings(&settings)?;
-    let updated = hotkey.update_settings(storage, &settings)?;
-    storage.refresh_config_backup()?;
-    Ok(updated)
+    storage.mutate_with_backup_guard(|| hotkey.update_settings(storage, &settings))
 }
 
 #[tauri::command]

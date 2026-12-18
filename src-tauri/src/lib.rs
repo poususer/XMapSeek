@@ -917,14 +917,21 @@ pub fn backup_stale_marker_path(backup_path: &Path) -> PathBuf {
     PathBuf::from(format!("{}.stale", backup_path.display()))
 }
 
-fn mark_config_backup_stale(storage: &Storage, backup_path: &Path) {
+pub(crate) fn write_backup_stale_marker_synced(backup_path: &Path) -> Result<(), AppError> {
     let stale_path = backup_stale_marker_path(backup_path);
     if let Some(parent) = stale_path.parent() {
         if !parent.as_os_str().is_empty() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent)?;
         }
     }
-    if std::fs::write(&stale_path, b"stale\n").is_err() && backup_path.is_file() {
+    let mut file = std::fs::File::create(&stale_path)?;
+    file.write_all(b"stale\n")?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn mark_config_backup_stale(storage: &Storage, backup_path: &Path) {
+    if write_backup_stale_marker_synced(backup_path).is_err() && backup_path.is_file() {
         let _ = std::fs::remove_file(backup_path);
     }
     let _ = storage.write(|conn| set_config_backup_stale(conn, true));
@@ -933,6 +940,13 @@ fn mark_config_backup_stale(storage: &Storage, backup_path: &Path) {
 /// Persists non-secret user configuration (directories, exclusions, settings, semantic config) for corruption recovery (`design.md §4.5`).
 pub fn backup_user_config(storage: &Storage, backup_path: &Path) -> Result<(), AppError> {
     let _guard = storage.lock_backup()?;
+    backup_user_config_locked(storage, backup_path)
+}
+
+pub(crate) fn backup_user_config_locked(
+    storage: &Storage,
+    backup_path: &Path,
+) -> Result<(), AppError> {
     let tmp = PathBuf::from(format!("{}.part", backup_path.display()));
     let stale_path = backup_stale_marker_path(backup_path);
 

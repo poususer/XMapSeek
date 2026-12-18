@@ -920,3 +920,162 @@ fn gate_g10_backup_write_failure_marks_stale_and_blocks_silent_recovery() {
     watcher.shutdown();
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn gate_g10_crash_between_db_commit_and_backup_refresh_keeps_stale_and_pauses_recovery() {
+    let ws = temp_workspace("xms_g10_crash_window");
+    let maps = ws.join("maps");
+    write_xmind_file(
+        &maps.join("public/visible.xmind"),
+        &[("s1", "Main", FixtureTopic::simple("v1", "VisibleTopic"))],
+    );
+    write_xmind_file(
+        &maps.join("secret/hidden.xmind"),
+        &[("s1", "Main", FixtureTopic::simple("h1", "PrivateTopic"))],
+    );
+
+    let db_path = ws.join("crash_window.db");
+    let backup_path = ws.join("crash_window.config-backup.json");
+    let sink = Arc::new(CaptureSink::default());
+
+    let (dir_id, initial_backup_json) = {
+        let opened =
+            open_storage_with_recovery(&db_path, &backup_path, Some(sink.as_ref())).unwrap();
+        let storage = opened.storage;
+        let watcher = Arc::new(
+            LibraryWatcher::start(
+                storage.clone(),
+                WatcherConfig {
+                    debounce_ms: 80,
+                    max_dirty_paths: 16,
+                    scanner: ScannerConfig {
+                        sharing_retry_delays_ms: [10, 20, 30],
+                    },
+                },
+                Arc::clone(&sink) as Arc<dyn EventSink>,
+            )
+            .unwrap(),
+        );
+
+        let dir = add_directory_impl(
+            &storage,
+            Some(&watcher),
+            maps.to_str().unwrap().to_string(),
+            Some("CrashWin".into()),
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let st = watcher.indexing_status().unwrap();
+            let files = storage
+                .read(|conn| list_files_by_dir(conn, dir.id))
+                .unwrap();
+            if watcher.is_watching(dir.id) && st.state == IndexingState::Idle && files.len() == 2 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "watcher did not finish initial watch and scan: status={st:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let initial_backup_json = std::fs::read_to_string(&backup_path).unwrap();
+        assert!(!backup_stale_marker_path(&backup_path).exists());
+
+        // Inject interruption AFTER pre-write `.stale` + DB commit, BEFORE atomic backup refresh.
+        storage.set_abort_before_backup_for_test(true);
+        let err = add_exclusion_impl(
+            &storage,
+            Some(sink.as_ref()),
+            dir.id,
+            ExclusionKind::Dir,
+            "secret".into(),
+        )
+        .unwrap_err();
+        assert!(!err.message.is_empty());
+
+        // Verify `.stale` is already on disk, DB committed the exclusion, and backup file was NOT updated.
+        assert!(
+            backup_stale_marker_path(&backup_path).exists(),
+            "pre-write stale marker must exist before DB commit"
+        );
+        assert_eq!(
+            storage
+                .read(|conn| list_exclusions(conn, Some(dir.id)))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            std::fs::read_to_string(&backup_path).unwrap(),
+            initial_backup_json
+        );
+
+        // Also verify disabling a directory still unwatches even when backup refresh fails.
+        assert!(watcher.is_watching(dir.id));
+        assert!(toggle_directory_impl(&storage, Some(&watcher), dir.id, false).is_err());
+        assert!(!watcher.is_watching(dir.id));
+
+        watcher.shutdown();
+        (dir.id, initial_backup_json)
+    };
+
+    // Backup still reflects pre-exclusion snapshot; `.stale` marker remains on disk.
+    assert_eq!(
+        std::fs::read_to_string(&backup_path).unwrap(),
+        initial_backup_json
+    );
+    assert!(backup_stale_marker_path(&backup_path).exists());
+
+    // Now simulate DB corruption and run real startup recovery.
+    std::fs::write(&db_path, b"CORRUPT_DB_IN_CRASH_WINDOW").unwrap();
+    let recovered =
+        open_storage_with_recovery(&db_path, &backup_path, Some(sink.as_ref())).unwrap();
+    assert!(recovered.recovered_from_corruption);
+    assert!(
+        recovered.scanning_paused_for_confirmation,
+        "recovery MUST pause scanning when pre-write .stale marker is present"
+    );
+    assert!(recovered
+        .storage
+        .read(get_scanning_paused_reason)
+        .unwrap()
+        .is_some());
+    assert!(sink
+        .notifications
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|n| n.code == "SCANNING_PAUSED"));
+
+    // Verify scanning cannot be triggered while paused.
+    let watcher = Arc::new(
+        LibraryWatcher::start(
+            recovered.storage.clone(),
+            WatcherConfig {
+                debounce_ms: 80,
+                max_dirty_paths: 16,
+                scanner: ScannerConfig {
+                    sharing_retry_delays_ms: [10, 20, 30],
+                },
+            },
+            Arc::clone(&sink) as Arc<dyn EventSink>,
+        )
+        .unwrap(),
+    );
+    watcher.start_all_with_reporting();
+    assert!(recovered
+        .storage
+        .read(|conn| list_files_by_dir(conn, dir_id))
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        rescan_directory_impl(&recovered.storage, Some(&watcher), dir_id)
+            .unwrap_err()
+            .code,
+        ErrorCode::Busy
+    );
+
+    watcher.shutdown();
+    let _ = std::fs::remove_dir_all(&ws);
+}

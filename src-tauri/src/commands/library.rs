@@ -35,10 +35,10 @@ pub fn add_directory_impl(
     alias: Option<String>,
 ) -> Result<Directory, AppError> {
     ensure_scanning_not_paused(storage)?;
-    let (dir, newly_created) =
-        storage.write(|conn| exclusion::add_directory_checked(conn, &path, alias.as_deref()))?;
+    let (dir, newly_created) = storage.mutate_with_backup_guard(|| {
+        storage.write(|conn| exclusion::add_directory_checked(conn, &path, alias.as_deref()))
+    })?;
     if newly_created {
-        storage.refresh_config_backup()?;
         if let Some(w) = watcher {
             let w_bg = Arc::clone(w);
             let dir_id = dir.id;
@@ -60,11 +60,10 @@ pub fn remove_directory_impl(
     if let Some(w) = watcher {
         w.unwatch_directory(dir_id);
     }
-    let deleted = storage.write(|conn| directories::delete_directory(conn, dir_id))?;
-    if deleted {
-        storage.refresh_config_backup()?;
-    }
-    Ok(())
+    storage.mutate_with_backup_guard(|| {
+        storage.write(|conn| directories::delete_directory(conn, dir_id))?;
+        Ok(())
+    })
 }
 
 pub fn toggle_directory_impl(
@@ -76,11 +75,22 @@ pub fn toggle_directory_impl(
     if enabled {
         ensure_scanning_not_paused(storage)?;
     }
-    let found = storage.write(|conn| directories::set_directory_enabled(conn, dir_id, enabled))?;
-    if !found {
-        return Err(AppError::not_found("Directory not found"));
+    let mut db_updated = false;
+    let res = storage.mutate_with_backup_guard(|| {
+        let found =
+            storage.write(|conn| directories::set_directory_enabled(conn, dir_id, enabled))?;
+        if !found {
+            return Err(AppError::not_found("Directory not found"));
+        }
+        db_updated = true;
+        Ok(())
+    });
+    if db_updated && !enabled {
+        if let Some(w) = watcher {
+            w.unwatch_directory(dir_id);
+        }
     }
-    storage.refresh_config_backup()?;
+    res?;
     if let Some(w) = watcher {
         if enabled {
             let w_bg = Arc::clone(w);
@@ -89,8 +99,6 @@ pub fn toggle_directory_impl(
                     w_bg.report_background_error(dir_id, &err);
                 }
             });
-        } else {
-            w.unwatch_directory(dir_id);
         }
     }
     Ok(())
@@ -103,8 +111,10 @@ pub fn rescan_directory_impl(
 ) -> Result<(), AppError> {
     if dir_id == 0 {
         let prev_paused_reason = storage.read(get_scanning_paused_reason)?;
-        storage.write(|conn| set_scanning_paused_reason(conn, None))?;
-        if let Err(err) = storage.refresh_config_backup() {
+        let res = storage.mutate_with_backup_guard(|| {
+            storage.write(|conn| set_scanning_paused_reason(conn, None))
+        });
+        if let Err(err) = res {
             if let Some(reason) = prev_paused_reason {
                 let _ = storage.write(|conn| set_scanning_paused_reason(conn, Some(&reason)));
             }
@@ -163,19 +173,26 @@ pub fn add_exclusion_impl(
     kind: ExclusionKind,
     rel_path: String,
 ) -> Result<Exclusion, AppError> {
-    let change = storage.write(|conn| exclusion::add_exclusion(conn, dir_id, kind, &rel_path))?;
-    if change.affected_files > 0 {
-        if let Some(s) = sink {
-            s.emit_files_changed(FilesChangedEvent {
-                dir_id,
-                added: 0,
-                removed: change.affected_files,
-                modified: 0,
-            });
+    let mut emitted_change = None;
+    let res = storage.mutate_with_backup_guard(|| {
+        let change =
+            storage.write(|conn| exclusion::add_exclusion(conn, dir_id, kind, &rel_path))?;
+        emitted_change = Some(change.clone());
+        Ok(change)
+    });
+    if let Some(ref change) = emitted_change {
+        if change.affected_files > 0 {
+            if let Some(s) = sink {
+                s.emit_files_changed(FilesChangedEvent {
+                    dir_id,
+                    added: 0,
+                    removed: change.affected_files,
+                    modified: 0,
+                });
+            }
         }
     }
-    storage.refresh_config_backup()?;
-    Ok(change.exclusion)
+    Ok(res?.exclusion)
 }
 
 pub fn remove_exclusion_impl(
@@ -183,8 +200,13 @@ pub fn remove_exclusion_impl(
     sink: Option<&dyn EventSink>,
     exclusion_id: Id,
 ) -> Result<(), AppError> {
-    let removed = storage.write(|conn| exclusion::remove_exclusion(conn, exclusion_id))?;
-    if let Some(change) = removed {
+    let mut emitted_change: Option<exclusion::ExclusionChange> = None;
+    let res = storage.mutate_with_backup_guard(|| {
+        let removed = storage.write(|conn| exclusion::remove_exclusion(conn, exclusion_id))?;
+        emitted_change = removed.clone();
+        Ok(removed)
+    });
+    if let Some(ref change) = emitted_change {
         if change.affected_files > 0 {
             if let Some(s) = sink {
                 s.emit_files_changed(FilesChangedEvent {
@@ -195,8 +217,8 @@ pub fn remove_exclusion_impl(
                 });
             }
         }
-        storage.refresh_config_backup()?;
     }
+    res?;
     Ok(())
 }
 
