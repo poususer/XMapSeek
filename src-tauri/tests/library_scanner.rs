@@ -1,5 +1,6 @@
 mod fixtures;
 
+#[cfg(windows)]
 use std::fs::OpenOptions;
 use std::time::Duration;
 
