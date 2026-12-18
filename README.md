@@ -15,7 +15,6 @@
 
 <p align="center">
   <a href="https://github.com/poususer/XMapSeek/actions/workflows/ci.yml"><img src="https://github.com/poususer/XMapSeek/actions/workflows/ci.yml/badge.svg" alt="GitHub Actions CI"></a>
-  <a href="https://github.com/poususer/XMapSeek/releases"><img src="https://img.shields.io/badge/Latest%20Release-GitHub%20Releases-e2491d.svg" alt="Latest Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-e2491d.svg" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/Windows-10%20%2F%2011-2b2118.svg" alt="Windows 10/11">
   <img src="https://img.shields.io/badge/Tauri-2-24c8db.svg" alt="Tauri 2">
@@ -63,9 +62,9 @@ XMapSeek 不试图替代 XMind。它常驻系统托盘，按下 `Alt+Space` 就�
 
 ## 下载与快速开始
 
-### 直接下载
+### 发布版本
 
-前往 [GitHub Releases](https://github.com/poususer/XMapSeek/releases) 获取 Windows 便携单文件 **`xmapseek.exe`**。无需安装，运行后在设置中添加一个或多个 XMind 目录即可开始检索。
+前往 [GitHub Releases](https://github.com/poususer/XMapSeek/releases) 查看已发布版本；如有可用的 Windows 发布包，可下载便携单文件 **`xmapseek.exe`**，无需安装，运行后在设置中添加一个或多个 XMind 目录即可开始检索。如果暂时没有可用发布包，请按下方步骤从源码构建。
 
 检索、枝杈预览和 Markdown 复制不依赖 XMind 运行；若要从结果打开导图或定位到节点，需要本机已安装 XMind 桌面端。
 
@@ -150,7 +149,7 @@ flowchart LR
     VIEW --> ACT["XMind 定位 · 文件管理器 · 剪贴板"]
 ```
 
-前端只负责界面与交互，文件系统、SQLite、网络、剪贴板和模拟输入能力都收口在 Rust / Tauri 侧；两端通过版本化的 `xms.ipc` 契约通信。
+前端只负责界面与交互，文件系统、SQLite、网络和模拟输入能力收口在 Rust / Tauri 侧；两端通过版本化的 `xms.ipc` 契约通信。剪贴板按内容分流：分支 Markdown 复制经 Tauri IPC `copy_branch_markdown` 在 Rust 侧生成并写入；右键菜单中的标题、面包屑与文件路径等纯文本复制由前端 `src/utils/clipboard.ts` 完成。
 
 ## 文档与参与
 

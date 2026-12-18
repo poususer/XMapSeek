@@ -15,7 +15,6 @@
 
 <p align="center">
   <a href="https://github.com/poususer/XMapSeek/actions/workflows/ci.yml"><img src="https://github.com/poususer/XMapSeek/actions/workflows/ci.yml/badge.svg" alt="GitHub Actions CI"></a>
-  <a href="https://github.com/poususer/XMapSeek/releases"><img src="https://img.shields.io/badge/Latest%20Release-GitHub%20Releases-e2491d.svg" alt="Latest Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-e2491d.svg" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/Windows-10%20%2F%2011-2b2118.svg" alt="Windows 10/11">
   <img src="https://img.shields.io/badge/Tauri-2-24c8db.svg" alt="Tauri 2">
@@ -63,9 +62,9 @@ It focuses on two things: **finding the right node faster**, and **making a foun
 
 ## Download and Quick Start
 
-### Direct Download
+### Published Builds
 
-Get the portable Windows executable **`xmapseek.exe`** from [GitHub Releases](https://github.com/poususer/XMapSeek/releases). No installer is required. After launch, add one or more XMind directories in settings.
+Check [GitHub Releases](https://github.com/poususer/XMapSeek/releases) for published versions. When a Windows release is available, download the portable **`xmapseek.exe`**; no installer is required. After launch, add one or more XMind directories in settings. If no release is available yet, follow the source-build steps below.
 
 Search, branch preview, and Markdown copy do not require XMind to be running. Opening a file in XMind or locating a topic requires XMind Desktop to be installed locally.
 
@@ -150,7 +149,7 @@ flowchart LR
     VIEW --> ACT["XMind locate · file manager · clipboard"]
 ```
 
-The frontend renders UI and interaction only. Filesystem access, SQLite, networking, clipboard writes, and simulated input stay behind Rust/Tauri and a versioned `xms.ipc` contract.
+The frontend renders UI and interaction only, while filesystem access, SQLite, networking, and simulated input stay behind Rust/Tauri and a versioned `xms.ipc` contract. Clipboard behavior is split by content: branch Markdown copy runs through the Tauri IPC command `copy_branch_markdown` and is rendered and written on the Rust side; plain-text context-menu copies for titles, breadcrumbs, and file paths are handled by `src/utils/clipboard.ts` in the frontend.
 
 ## Documentation and Contributing
 
