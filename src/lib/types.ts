@@ -325,6 +325,7 @@ export type IpcCommandName =
   | 'get_outline'
   | 'copy_branch_markdown'
   | 'open_file_and_locate'
+  | 'reveal_in_file_manager'
   | 'get_indexing_status'
   | 'get_semantic_status'
   | 'configure_semantic'
@@ -352,6 +353,7 @@ export const IPC_COMMAND_NAMES: readonly IpcCommandName[] = [
   'get_outline',
   'copy_branch_markdown',
   'open_file_and_locate',
+  'reveal_in_file_manager',
   'get_indexing_status',
   'get_semantic_status',
   'configure_semantic',
@@ -380,6 +382,7 @@ export interface IpcClient {
   getOutline(fileId: Id): Promise<Outline>;
   copyBranchMarkdown(fileId: Id, topicId: string): Promise<CopyBranchResult>;
   openFileAndLocate(fileId: Id, topicId: string, locate: boolean): Promise<LocateResult>;
+  revealInFileManager(fileId: Id): Promise<void>;
   getIndexingStatus(): Promise<IndexingStatus>;
   getSemanticStatus(): Promise<SemanticStatus>;
   configureSemantic(config: SemanticConfig): Promise<SemanticStatus>;

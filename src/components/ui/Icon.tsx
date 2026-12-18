@@ -20,7 +20,8 @@ export type IconName =
   | 'undo'
   | 'download'
   | 'plug'
-  | 'key';
+  | 'key'
+  | 'filter';
 
 const PATHS: Record<IconName, ReactNode> = {
   search: (
@@ -124,6 +125,7 @@ const PATHS: Record<IconName, ReactNode> = {
       <path d="M12 12h7.5M16.5 12v2.8M19 12v2" />
     </>
   ),
+  filter: <path d="M4.5 6h15l-5.8 6.8v4.7l-3.4 1.5v-6.2Z" />,
 };
 
 interface IconProps extends Omit<SVGProps<SVGSVGElement>, 'name'> {

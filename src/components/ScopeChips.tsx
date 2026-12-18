@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { Capsule, Directory, Exclusion, Id } from '../lib/types';
 import { registerCaptureEscape } from '../utils/escape';
+import { computeMenuPosition, type MenuCoords } from '../utils/menuPosition';
 import { Icon } from './ui/Icon';
 
 export function capsuleKey(c: Pick<Capsule, 'dirId' | 'subdir'>): string {
@@ -30,9 +31,28 @@ export function ScopeChips({
   onRestoreExclusion,
 }: ScopeChipsProps) {
   const [menu, setMenu] = useState<{ x: number; y: number; capsule: Capsule } | null>(null);
+  const [menuPos, setMenuPos] = useState<MenuCoords | null>(null);
   const [restoreOpen, setRestoreOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
   const restoreRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    if (!menu || !menuRef.current) {
+      setMenuPos(null);
+      return;
+    }
+    const rect = menuRef.current.getBoundingClientRect();
+    setMenuPos(
+      computeMenuPosition({
+        x: menu.x,
+        y: menu.y,
+        width: rect.width,
+        height: rect.height,
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
+      }),
+    );
+  }, [menu]);
 
   useEffect(() => {
     if (!menu && !restoreOpen) return;
@@ -150,7 +170,11 @@ export function ScopeChips({
         <div
           ref={menuRef}
           className="ctxmenu ctxmenu--float"
-          style={{ left: Math.min(menu.x, window.innerWidth - 220), top: Math.min(menu.y, window.innerHeight - 90) }}
+          style={
+            menuPos
+              ? { left: menuPos.left, top: menuPos.top, maxHeight: menuPos.maxHeight }
+              : { left: menu.x, top: menu.y, maxHeight: Math.max(80, window.innerHeight - 16) }
+          }
           role="menu"
         >
           <button

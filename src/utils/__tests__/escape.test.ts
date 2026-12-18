@@ -48,7 +48,7 @@ function createMockWindowTarget(): KeydownTarget & { dispatchEscape(): boolean }
 }
 
 describe('layered Escape priority', () => {
-  it('resolves priority order: contextMenu > settings > queryOrScope > hideWindow', () => {
+  it('resolves priority order: contextMenu > settings > queryOrScope > none', () => {
     expect(
       resolveEscapeLayer({ contextMenuOpen: true, settingsOpen: true, hasQueryOrScope: true }),
     ).toBe('contextMenu');
@@ -60,10 +60,10 @@ describe('layered Escape priority', () => {
     ).toBe('queryOrScope');
     expect(
       resolveEscapeLayer({ contextMenuOpen: false, settingsOpen: false, hasQueryOrScope: false }),
-    ).toBe('hideWindow');
+    ).toBe('none');
   });
 
-  it('closes only open context menu on first Esc without clearing search query, then steps down layer by layer', () => {
+  it('closes only open context menu on first Esc without clearing search query, and keeps window visible in empty state', () => {
     const win = createMockWindowTarget();
     let menuOpen = true;
     let settingsOpen = true;
@@ -84,7 +84,7 @@ describe('layered Escape priority', () => {
       else if (layer === 'queryOrScope') {
         query = '';
         scope = [];
-      } else {
+      } else if (layer !== 'none') {
         hiddenCalls += 1;
       }
     };
@@ -117,9 +117,9 @@ describe('layered Escape priority', () => {
     expect(scope).toEqual([]);
     expect(hiddenCalls).toBe(0);
 
-    // 4th Esc: hides window.
+    // 4th Esc (empty state): keeps window visible, never calls hideWindow.
     win.dispatchEscape();
-    expect(hiddenCalls).toBe(1);
+    expect(hiddenCalls).toBe(0);
 
     win.removeEventListener('keydown', appListener, false);
   });

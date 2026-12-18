@@ -4,11 +4,13 @@ Branch preview lets a user inspect the selected topic in context—either as a l
 
 ## Sub-features
 
-- `preview-navigate` moves selection across result rows with `ArrowDown`/`ArrowUp` or mouse click.
+- `preview-navigate` moves selection across result rows with `ArrowDown`/`ArrowUp` or left-click (hover highlights without stealing focus).
 - `preview-local` shows ancestor trail, focus node (labels and notes), child topics, and siblings.
 - `preview-outline` toggles to `整图大纲` and highlights the focused node across sheets.
+- `action-inline` shows floating mini `复制分支` and `在 XMind 打开` icon buttons on hovered/selected rows without shifting title layout.
+- `action-context-menu` opens a 3-group viewport-clamped context menu (`打开与定位`, `多格式复制`, `筛选与屏蔽`) on row right-click.
 - `action-copy` copies the selected branch as indented Markdown (`复制分支` or `Ctrl+Enter`) and records recent search.
-- `action-open` triggers `在 XMind 打开` / `打开并定位` (`Enter` or click) and reports feedback toast.
+- `action-open` triggers `在 XMind 打开` / `打开并定位` (`Enter`, double-click, or click) and keeps window open by default.
 
 ## How to get to it (user POV)
 
@@ -32,6 +34,6 @@ Preconditions:
 
 ## Gotchas
 
-- `autoHide` (`用完自动收起`) calls `hideWindow()` after 380 ms; in browser preview `inTauri()` is false so it is a safe no-op, whereas in the desktop app the window hides.
+- `autoHide` (`用完自动收起`) defaults to `false` (off) so actions keep the window open unless explicitly enabled; in browser preview `inTauri()` is false so `hideWindow()` is a safe no-op.
 - Do not rely on `navigator.clipboard` inside headless browser preview: `copy_branch_markdown` executes in Rust in Tauri and returns `{ nodeCount, bytes }` in `mockIpc`.
 - Always check `action-open` with `locateEnabled` both off (`在 XMind 打开`) and on (`打开并定位`) if testing settings integration.

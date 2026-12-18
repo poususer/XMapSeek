@@ -1,30 +1,61 @@
 import { useCallback, useState } from 'react';
 
-const KEY = 'xmapseek.prefs.v1';
+const KEY = 'xmapseek.prefs.v2';
+const LEGACY_KEY = 'xmapseek.prefs.v1';
 const MAX_RECENT = 6;
 
-interface Prefs {
-  /** 打开/复制成功后自动收起窗口 */
+export interface Prefs {
+  /** 打开/复制成功后自动收起窗口（默认关闭） */
   autoHide: boolean;
   recent: string[];
 }
 
-const DEFAULTS: Prefs = { autoHide: true, recent: [] };
+const DEFAULTS: Prefs = { autoHide: false, recent: [] };
 
-function load(): Prefs {
+type StorageLike = Pick<Storage, 'getItem' | 'setItem'>;
+
+function sanitizeRecent(raw: unknown): string[] {
+  return Array.isArray(raw)
+    ? raw.filter((q): q is string => typeof q === 'string').slice(0, MAX_RECENT)
+    : [];
+}
+
+/** 读取偏好；首次升级到 v2 时保留历史搜索词并将 autoHide 温和重置为 false */
+export function loadPrefsFromStorage(storage: StorageLike | undefined): Prefs {
+  if (!storage) return DEFAULTS;
   try {
-    const raw = window.localStorage.getItem(KEY);
-    if (!raw) return DEFAULTS;
-    const parsed = JSON.parse(raw) as Partial<Prefs>;
-    return {
-      autoHide: typeof parsed.autoHide === 'boolean' ? parsed.autoHide : DEFAULTS.autoHide,
-      recent: Array.isArray(parsed.recent)
-        ? parsed.recent.filter((q): q is string => typeof q === 'string').slice(0, MAX_RECENT)
-        : [],
-    };
+    const raw = storage.getItem(KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<Prefs>;
+      return {
+        autoHide: typeof parsed.autoHide === 'boolean' ? parsed.autoHide : DEFAULTS.autoHide,
+        recent: sanitizeRecent(parsed.recent),
+      };
+    }
+
+    const legacyRaw = storage.getItem(LEGACY_KEY);
+    if (legacyRaw) {
+      const legacy = JSON.parse(legacyRaw) as Partial<Prefs>;
+      const migrated: Prefs = {
+        autoHide: false,
+        recent: sanitizeRecent(legacy.recent),
+      };
+      try {
+        storage.setItem(KEY, JSON.stringify(migrated));
+      } catch {
+        /* 迁移写入失败不影响返回默认值 */
+      }
+      return migrated;
+    }
+
+    return DEFAULTS;
   } catch {
     return DEFAULTS;
   }
+}
+
+function load(): Prefs {
+  return loadPrefsFromStorage(typeof window !== 'undefined' ? window.localStorage : undefined);
 }
 
 function save(prefs: Prefs): void {

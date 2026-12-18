@@ -51,7 +51,7 @@ describe('labels & error mapping', () => {
     });
   });
 
-  it('wires all 25 IPC methods and 5 events into UI/hooks (no dead IPC)', () => {
+  it('wires all 26 IPC methods and 5 events into UI/hooks (no dead IPC)', () => {
     const srcRoot = resolve(process.cwd(), 'src');
     const uiCode = collectSourceFiles(srcRoot)
       .map((p) => readFileSync(p, 'utf-8'))

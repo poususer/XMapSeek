@@ -189,6 +189,10 @@ def run_e2e(url: str, out_dir: Path, repo_root: Path) -> dict[str, Any]:
         page.locator('[data-testid="xmapseek-shell"]').wait_for(timeout=10000)
         page.get_by_role("heading", name="敲几个字，直达那根枝杈").wait_for(timeout=10000)
         page.get_by_text("已收录 2 份导图 · 来自 1 个目录").wait_for(timeout=10000)
+        page.get_by_text("清空搜索").wait_for(timeout=10000)
+        # Empty-state Escape must keep shell visible
+        page.keyboard.press("Escape")
+        assert page.locator('[data-testid="xmapseek-shell"]').is_visible()
         assert_hygiene(page, "home-960x640", hygiene_log)
         page.screenshot(path=str(out_dir / "home.png"))
         steps_passed.append("home-standby")
@@ -217,10 +221,44 @@ def run_e2e(url: str, out_dir: Path, repo_root: Path) -> dict[str, Any]:
         page.get_by_text(re.compile(r"共 \d+ 处命中")).wait_for(timeout=10000)
         steps_passed.append("search-notes-and-mode-switch")
 
-        # 4. Multi-hit navigation & outline view toggle
+        # 4. Multi-hit navigation: hover must NOT steal focus; click locks selection; inline quick buttons
         search_box.fill("检索")
         options = listbox.get_by_role("option")
         options.nth(1).wait_for(timeout=10000)
+        assert options.nth(0).get_attribute("aria-selected") == "true"
+        first_title = options.nth(0).locator(".row__title").inner_text()
+        second_title = options.nth(1).locator(".row__title").inner_text()
+
+        # Hover over row 1 -> row 0 MUST remain selected and preview MUST stay on row 0
+        options.nth(1).hover()
+        page.mouse.move(
+            options.nth(1).bounding_box()["x"] + 80,
+            options.nth(1).bounding_box()["y"] + 16,
+        )
+        assert options.nth(0).get_attribute("aria-selected") == "true"
+        assert options.nth(1).get_attribute("aria-selected") == "false"
+        preview.locator(".tr--focus .tr__title").get_by_text(first_title).wait_for(timeout=5000)
+
+        # Left-click row 1 -> locks selection on row 1 even after mouse moves elsewhere
+        options.nth(1).click()
+        assert options.nth(1).get_attribute("aria-selected") == "true"
+        preview.locator(".tr--focus .tr__title").get_by_text(second_title).wait_for(timeout=5000)
+        page.locator("footer.actions").hover()
+        assert options.nth(1).get_attribute("aria-selected") == "true"
+
+        # Inline mini quick button on hovered row 0 (while row 1 is selected): copies row 0 without stealing selection
+        options.nth(0).hover()
+        options.nth(0).get_by_role("button", name=re.compile(r"^复制「.+」分支$")).click()
+        page.get_by_role("status").get_by_text(f"已复制「{first_title}」整条分支").wait_for(timeout=10000)
+        assert options.nth(1).get_attribute("aria-selected") == "true"
+
+        # Inline mini open button on row 1 & double-click open
+        options.nth(1).get_by_role("button", name=re.compile(r"^在 XMind 中打开「.+」$")).click()
+        page.get_by_role("status").get_by_text(re.compile(r"已在 XMind 中打开")).wait_for(timeout=10000)
+        assert page.locator('[data-testid="xmapseek-shell"]').is_visible()
+
+        # Keyboard ArrowUp/ArrowDown & outline view toggle
+        page.keyboard.press("ArrowUp")
         assert options.nth(0).get_attribute("aria-selected") == "true"
         page.keyboard.press("ArrowDown")
         assert options.nth(1).get_attribute("aria-selected") == "true"
@@ -233,12 +271,15 @@ def run_e2e(url: str, out_dir: Path, repo_root: Path) -> dict[str, Any]:
         assert_hygiene(page, "outline-960x640", hygiene_log)
         page.screenshot(path=str(out_dir / "outline.png"))
         view_group.get_by_role("radio", name="局部枝杈").click()
-        steps_passed.append("navigation-and-outline")
+        steps_passed.append("hover-no-steal-click-lock-inline-and-outline")
 
-        # 5. Copy branch & open file actions + recent query persistence
-        page.get_by_role("button", name=re.compile(r"复制分支")).click()
+        # 5. Copy branch & open file actions (ActionBar) + double click + recent query persistence
+        actions_bar = page.locator("footer.actions")
+        actions_bar.get_by_role("button", name=re.compile(r"复制分支")).click()
         page.get_by_role("status").get_by_text(re.compile(r"已复制「.+」整条分支")).wait_for(timeout=10000)
-        page.get_by_role("button", name=re.compile(r"在 XMind 打开")).click()
+        actions_bar.get_by_role("button", name=re.compile(r"在 XMind 打开")).click()
+        page.get_by_role("status").get_by_text(re.compile(r"已在 XMind 中打开")).wait_for(timeout=10000)
+        options.nth(0).dblclick()
         page.get_by_role("status").get_by_text(re.compile(r"已在 XMind 中打开")).wait_for(timeout=10000)
         steps_passed.append("copy-and-open-actions")
 
@@ -256,7 +297,51 @@ def run_e2e(url: str, out_dir: Path, repo_root: Path) -> dict[str, Any]:
         page.get_by_text("最近搜过").wait_for(timeout=10000)
         steps_passed.append("scope-empty-escape-recent")
 
-        # 7. Context-menu exclusion on capsule & restore
+        # 7. Result row 3-group context menu (viewport-clamped, Esc close, reveal, copy formats, filter & exclude)
+        search_box.fill("检索")
+        options.nth(1).wait_for(timeout=10000)
+        assert options.nth(0).get_attribute("aria-selected") == "true"
+        row1_box = options.nth(1).bounding_box()
+        assert row1_box is not None
+        # Right-click near right edge of row 1 -> auto-locks row 1 and opens menu without clipping
+        options.nth(1).click(button="right", position={"x": max(10, row1_box["width"] - 20), "y": 14})
+        assert options.nth(1).get_attribute("aria-selected") == "true"
+        ctx_menu = page.get_by_role("menu", name="结果操作菜单")
+        ctx_menu.wait_for(timeout=10000)
+        assert ctx_menu.get_by_role("group", name="打开与定位").is_visible()
+        assert ctx_menu.get_by_role("group", name="多格式复制").is_visible()
+        assert ctx_menu.get_by_role("group", name="筛选与屏蔽").is_visible()
+        menu_box = ctx_menu.bounding_box()
+        assert menu_box is not None
+        assert menu_box["x"] >= 0 and menu_box["y"] >= 0
+        assert menu_box["x"] + menu_box["width"] <= 960
+        assert menu_box["y"] + menu_box["height"] <= 640
+
+        # Esc closes context menu without clearing search query
+        page.keyboard.press("Escape")
+        ctx_menu.wait_for(state="detached", timeout=10000)
+        assert search_box.input_value() == "检索"
+
+        # Reveal in file manager (friendly mock toast)
+        options.nth(1).click(button="right")
+        ctx_menu.wait_for(timeout=10000)
+        ctx_menu.get_by_role("menuitem", name="在资源管理器中显示文件").click()
+        page.get_by_role("status").get_by_text(re.compile(r"浏览器预览模式|资源管理器")).wait_for(timeout=10000)
+
+        # Copy node title & breadcrumb & full path (toast appears cleanly)
+        options.nth(1).click(button="right")
+        ctx_menu.wait_for(timeout=10000)
+        ctx_menu.get_by_role("menuitem", name="复制当前节点标题").click()
+        page.get_by_role("status").get_by_text(re.compile(r"已复制节点标题|写入剪贴板失败")).wait_for(timeout=10000)
+
+        # Filter to directory capsule via context menu
+        options.nth(1).click(button="right")
+        ctx_menu.wait_for(timeout=10000)
+        ctx_menu.get_by_role("menuitem", name="仅看所属目录的结果").click()
+        assert "is-on" in (scope_group.get_by_role("button", name=re.compile(r"架构设计")).get_attribute("class") or "")
+        scope_group.get_by_role("button", name="全部").click()
+
+        # Context-menu exclusion on capsule & restore
         scope_group.get_by_role("button", name=re.compile(r"架构设计")).click(button="right")
         page.get_by_role("menu").get_by_role("menuitem", name="屏蔽「架构设计」目录").click()
         search_box.fill("swdt")
@@ -268,7 +353,7 @@ def run_e2e(url: str, out_dir: Path, repo_root: Path) -> dict[str, Any]:
         restore_dlg.get_by_role("button", name="恢复").click()
         listbox.get_by_text("思维导图节点展平").wait_for(timeout=10000)
         page.keyboard.press("Escape")
-        steps_passed.append("exclusion-and-restore")
+        steps_passed.append("context-menu-exclusion-and-restore")
 
         # 8. Settings popover: dirs, prefs, semantic + narrow viewport check
         page.get_by_role("button", name="目录与选项（Ctrl+,）").click()
@@ -286,10 +371,12 @@ def run_e2e(url: str, out_dir: Path, repo_root: Path) -> dict[str, Any]:
         temp_row.get_by_role("button", name="确认移除").click()
         temp_row.wait_for(state="detached", timeout=10000)
 
-        # Prefs tab: toggle locate switch -> verify ActionBar label -> toggle back
+        # Prefs tab: verify autoHide defaults OFF + toggle locate switch -> verify ActionBar label -> toggle back
         tabs = dlg.get_by_role("radiogroup", name="设置分类")
         tabs.get_by_role("radio", name="快捷键与选项").click()
         dlg.get_by_text("xms.ipc 1.0.0").wait_for(timeout=10000)
+        autohide_sw = dlg.get_by_role("switch", name="用完自动收起")
+        assert autohide_sw.get_attribute("aria-checked") == "false"
         locate_sw = dlg.get_by_role("switch", name="打开时定位到枝杈")
         locate_sw.click()
         assert locate_sw.get_attribute("aria-checked") == "true"
@@ -321,10 +408,26 @@ def run_e2e(url: str, out_dir: Path, repo_root: Path) -> dict[str, Any]:
         dlg.wait_for(state="detached", timeout=10000)
         steps_passed.append("settings-dirs-prefs-semantic")
 
-        # 9. Narrow <720px viewport check (640x640)
+        # 9. Narrow <720px viewport check (640x640) + context menu viewport clamp near bottom/right
         page.set_viewport_size({"width": 640, "height": 640})
         search_box.fill("swdt")
         listbox.get_by_text("思维导图节点展平").wait_for(timeout=10000)
+        narrow_row = listbox.get_by_role("option").first
+        narrow_box = narrow_row.bounding_box()
+        assert narrow_box is not None
+        narrow_row.click(
+            button="right",
+            position={"x": max(10, narrow_box["width"] - 20), "y": max(6, narrow_box["height"] - 8)},
+        )
+        narrow_menu = page.get_by_role("menu", name="结果操作菜单")
+        narrow_menu.wait_for(timeout=10000)
+        n_menu_box = narrow_menu.bounding_box()
+        assert n_menu_box is not None
+        assert n_menu_box["x"] >= 0 and n_menu_box["y"] >= 0
+        assert n_menu_box["x"] + n_menu_box["width"] <= 640
+        assert n_menu_box["y"] + n_menu_box["height"] <= 640
+        page.keyboard.press("Escape")
+        narrow_menu.wait_for(state="detached", timeout=10000)
         assert_hygiene(page, "narrow-640x640", hygiene_log)
         page.screenshot(path=str(out_dir / "narrow-640.png"))
         steps_passed.append("responsive-640x640")

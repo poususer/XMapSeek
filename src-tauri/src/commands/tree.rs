@@ -6,8 +6,9 @@ use crate::desktop::clipboard::{
     copy_branch_markdown_with_writer, ClipboardWriter, SystemClipboard,
 };
 use crate::desktop::locate::{
-    default_locate_platform, resolve_and_validate_open_target, FileOpener, LocateConfig,
-    LocateCoordinator, LocatePlatform, SystemFileOpener,
+    default_locate_platform, resolve_and_validate_file_path, resolve_and_validate_open_target,
+    FileOpener, FileRevealer, LocateConfig, LocateCoordinator, LocatePlatform, SystemFileOpener,
+    SystemFileRevealer,
 };
 use crate::dto::{CopyBranchResult, Id, LocalTree, LocateResult, Outline};
 use crate::error::AppError;
@@ -128,4 +129,33 @@ pub async fn open_file_and_locate(
     })
     .await
     .map_err(|_| AppError::internal("Open and locate task panicked"))?
+}
+
+pub fn reveal_in_file_manager_impl(
+    storage: &Storage,
+    revealer: &dyn FileRevealer,
+    file_id: Id,
+) -> Result<(), AppError> {
+    let target = storage.read(|conn| resolve_and_validate_file_path(conn, file_id))?;
+    revealer.reveal_path(&target.canonical_path)?;
+    tracing::info!(
+        stage = "reveal_in_file_manager",
+        file_id = file_id,
+        "revealed file in file manager"
+    );
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn reveal_in_file_manager(
+    state: State<'_, AppState>,
+    file_id: Id,
+) -> Result<(), AppError> {
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || {
+        let revealer = SystemFileRevealer;
+        reveal_in_file_manager_impl(&storage, &revealer, file_id)
+    })
+    .await
+    .map_err(|_| AppError::internal("Reveal in file manager task panicked"))?
 }

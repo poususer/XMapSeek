@@ -45,7 +45,7 @@ describe('xms.ipc 1.0.0 contract', () => {
     }>('contract_manifest.json');
 
     expect(IPC_VERSION).toBe(manifest.ipcVersion);
-    expect(IPC_COMMAND_NAMES).toHaveLength(25);
+    expect(IPC_COMMAND_NAMES).toHaveLength(26);
     expect([...IPC_COMMAND_NAMES]).toEqual(manifest.commands);
     expect(IPC_EVENT_NAMES).toHaveLength(5);
     expect([...IPC_EVENT_NAMES]).toEqual(manifest.events);
@@ -82,7 +82,7 @@ describe('xms.ipc 1.0.0 contract', () => {
     ).toThrowError();
   });
 
-  it('covers all 25 commands and 5 events in mock IPC', async () => {
+  it('covers all 26 commands and 5 events in mock IPC', async () => {
     clearMockEventListeners();
     const client = createMockIpc();
 
@@ -145,6 +145,7 @@ describe('xms.ipc 1.0.0 contract', () => {
     const opened = await client.openFileAndLocate(101, 't-swdt', true);
     expect(opened.opened).toBe(true);
     expect(opened.locate).toBe('sent');
+    await client.revealInFileManager(101);
 
     const idxStatus = await client.getIndexingStatus();
     expect(idxStatus.state).toBe('idle');

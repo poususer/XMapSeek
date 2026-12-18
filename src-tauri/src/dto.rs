@@ -4,7 +4,7 @@ pub const IPC_VERSION: &str = "1.0.0";
 
 pub type Id = i64;
 
-pub const IPC_COMMAND_NAMES: [&str; 25] = [
+pub const IPC_COMMAND_NAMES: [&str; 26] = [
     "get_app_info",
     "get_settings",
     "update_settings",
@@ -22,6 +22,7 @@ pub const IPC_COMMAND_NAMES: [&str; 25] = [
     "get_outline",
     "copy_branch_markdown",
     "open_file_and_locate",
+    "reveal_in_file_manager",
     "get_indexing_status",
     "get_semantic_status",
     "configure_semantic",

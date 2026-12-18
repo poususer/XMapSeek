@@ -65,6 +65,113 @@ impl FileOpener for MemoryFileOpener {
     }
 }
 
+/// Abstraction for revealing a validated local file path in the OS file manager.
+pub trait FileRevealer: Send + Sync {
+    fn reveal_path(&self, path: &Path) -> Result<(), AppError>;
+}
+
+/// Strips Windows `\\?\` or `\\?\UNC\` verbatim prefixes so Explorer `/select,` resolves cleanly.
+pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Builds a safe `/select,"<abs_path>"` argument for Windows `explorer.exe` (no shell).
+pub fn build_windows_explorer_select_arg(path: &Path) -> Result<String, AppError> {
+    let clean = strip_verbatim_prefix(path);
+    let s = clean.to_string_lossy();
+    if s.is_empty() || s.chars().any(|c| matches!(c, '"' | '\0' | '\r' | '\n')) {
+        return Err(AppError::new(
+            ErrorCode::OutOfScope,
+            "Resolved path contains invalid characters",
+        ));
+    }
+    Ok(format!("/select,\"{s}\""))
+}
+
+/// Production file revealer opening the OS file manager with the validated file selected.
+#[derive(Debug, Default)]
+pub struct SystemFileRevealer;
+
+impl FileRevealer for SystemFileRevealer {
+    fn reveal_path(&self, path: &Path) -> Result<(), AppError> {
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            let select_arg = build_windows_explorer_select_arg(path)?;
+            std::process::Command::new("explorer.exe")
+                .raw_arg(select_arg)
+                .spawn()
+                .map_err(|_| {
+                    AppError::new(
+                        ErrorCode::OpenFailed,
+                        "Failed to reveal file in Windows Explorer",
+                    )
+                })?;
+            Ok(())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let target = path.parent().unwrap_or(path);
+            open::that_detached(target).map_err(|_| {
+                AppError::new(
+                    ErrorCode::OpenFailed,
+                    "Failed to open parent directory in file manager",
+                )
+            })
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct MemoryFileRevealer {
+    revealed: Mutex<Vec<PathBuf>>,
+    fail: std::sync::atomic::AtomicBool,
+}
+
+impl MemoryFileRevealer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn revealed_paths(&self) -> Vec<PathBuf> {
+        self.revealed.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn set_fail(&self, fail: bool) {
+        self.fail.store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl FileRevealer for MemoryFileRevealer {
+    fn reveal_path(&self, path: &Path) -> Result<(), AppError> {
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(AppError::new(
+                ErrorCode::OpenFailed,
+                "Simulated file reveal failure",
+            ));
+        }
+        if let Ok(mut guard) = self.revealed.lock() {
+            guard.push(path.to_path_buf());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedFilePath {
+    pub file_id: Id,
+    pub canonical_path: PathBuf,
+    pub file_stem: String,
+    pub is_stale: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedOpenTarget {
     pub file_id: Id,
@@ -74,12 +181,11 @@ pub struct ValidatedOpenTarget {
     pub is_stale: bool,
 }
 
-/// Re-validates `file_id` and `topic_id` against DB scope, exclusions, symlink rules, and disk existence.
-pub fn resolve_and_validate_open_target(
+/// Re-validates `file_id` against DB scope, exclusions, symlink rules, and disk existence.
+pub fn resolve_and_validate_file_path(
     conn: &Connection,
     file_id: Id,
-    topic_id: &str,
-) -> Result<ValidatedOpenTarget, AppError> {
+) -> Result<ValidatedFilePath, AppError> {
     let row = conn
         .query_row(
             "SELECT d.path, d.enabled, d.state, f.rel_path, f.file_stem, f.status, f.excluded
@@ -109,18 +215,6 @@ pub fn resolve_and_validate_open_target(
     if excluded != 0 || dir_enabled == 0 || dir_state == "offline" {
         return Err(AppError::not_found("File is excluded or offline"));
     }
-
-    let topic_title: Option<String> = conn
-        .query_row(
-            "SELECT title FROM topics WHERE file_id = ?1 AND topic_id = ?2",
-            params![file_id, topic_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-
-    let Some(topic_title) = topic_title else {
-        return Err(AppError::not_found("Topic not found"));
-    };
 
     let rel_check = Path::new(&rel_path);
     for comp in rel_check.components() {
@@ -173,12 +267,40 @@ pub fn resolve_and_validate_open_target(
         ));
     }
 
-    Ok(ValidatedOpenTarget {
+    Ok(ValidatedFilePath {
         file_id,
         canonical_path: canonical_target,
         file_stem,
-        topic_title,
         is_stale: status == "stale" || status == "failed",
+    })
+}
+
+/// Re-validates `file_id` and `topic_id` against DB scope, exclusions, symlink rules, and disk existence.
+pub fn resolve_and_validate_open_target(
+    conn: &Connection,
+    file_id: Id,
+    topic_id: &str,
+) -> Result<ValidatedOpenTarget, AppError> {
+    let validated = resolve_and_validate_file_path(conn, file_id)?;
+
+    let topic_title: Option<String> = conn
+        .query_row(
+            "SELECT title FROM topics WHERE file_id = ?1 AND topic_id = ?2",
+            params![file_id, topic_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+
+    let Some(topic_title) = topic_title else {
+        return Err(AppError::not_found("Topic not found"));
+    };
+
+    Ok(ValidatedOpenTarget {
+        file_id: validated.file_id,
+        canonical_path: validated.canonical_path,
+        file_stem: validated.file_stem,
+        topic_title,
+        is_stale: validated.is_stale,
     })
 }
 

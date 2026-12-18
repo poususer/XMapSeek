@@ -44,7 +44,7 @@ export function ActionBar({
             <Kbd>↑</Kbd>
             <Kbd>↓</Kbd> 选择
             <i />
-            <Kbd>Esc</Kbd> 清空 / 收起
+            <Kbd>Esc</Kbd> 清空搜索
           </span>
         )}
       </div>

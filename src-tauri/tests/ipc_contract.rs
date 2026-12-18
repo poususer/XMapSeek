@@ -51,7 +51,7 @@ fn contract_manifest_matches_rust_constants() {
     let manifest: ContractManifest = serde_json::from_str(&raw).unwrap();
 
     assert_eq!(manifest.ipc_version, IPC_VERSION);
-    assert_eq!(manifest.commands.len(), 25);
+    assert_eq!(manifest.commands.len(), 26);
     assert_eq!(
         manifest
             .commands

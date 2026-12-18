@@ -75,7 +75,7 @@ impl LocatePlatform for DummyLocatePlat {
 }
 
 #[test]
-fn gate_g8_all_25_ipc_commands_registered_and_consistent() {
+fn gate_g8_all_26_ipc_commands_registered_and_consistent() {
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let lib_src = std::fs::read_to_string(manifest_dir.join("src/lib.rs")).unwrap();
     for cmd in IPC_COMMAND_NAMES {

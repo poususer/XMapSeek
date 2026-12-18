@@ -7,10 +7,11 @@ use std::time::Duration;
 use fixtures::{temp_workspace, write_xmind_file, FixtureTopic};
 use serde_json::Value;
 use xmapseek_lib::commands::library::add_exclusion_impl;
-use xmapseek_lib::commands::tree::open_file_and_locate_impl;
+use xmapseek_lib::commands::tree::{open_file_and_locate_impl, reveal_in_file_manager_impl};
 use xmapseek_lib::desktop::locate::{
-    ClipboardBackup, ClipboardProbe, LocateConfig, LocateCoordinator, LocatePlatform,
-    MemoryFileOpener, WindowSnapshot,
+    build_windows_explorer_select_arg, strip_verbatim_prefix, ClipboardBackup, ClipboardProbe,
+    LocateConfig, LocateCoordinator, LocatePlatform, MemoryFileOpener, MemoryFileRevealer,
+    WindowSnapshot,
 };
 use xmapseek_lib::dto::{
     AppNotificationEvent, ClipboardOutcome, ExclusionKind, FilesChangedEvent,
@@ -188,4 +189,83 @@ fn capability_and_csp_audit_enforce_minimal_frontend_permissions() {
     assert!(!csp.contains("unsafe-eval"));
     assert!(!csp.contains("http:"));
     assert!(!csp.contains("https:"));
+}
+
+#[test]
+fn reveal_in_file_manager_enforces_whitelist_exclusions_and_safe_explorer_args() {
+    let ws = temp_workspace("xms_reveal_security");
+    let maps = ws.join("maps");
+    let file_path = maps.join("sub/team plan.xmind");
+    write_xmind_file(
+        &file_path,
+        &[("s1", "Main", FixtureTopic::simple("root", "Root"))],
+    );
+
+    let storage = Storage::open(&ws.join("reveal.db")).unwrap();
+    let dir = storage
+        .write(|conn| Ok(add_directory_checked(conn, maps.to_str().unwrap(), None)?.0))
+        .unwrap();
+    scan_directory(&storage, dir.id, &ScannerConfig::default(), None).unwrap();
+    let file = storage
+        .read(|conn| list_files_by_dir(conn, dir.id))
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+
+    let revealer = MemoryFileRevealer::new();
+
+    // 1. Unknown file_id -> NotFound and nothing revealed
+    let missing_err = reveal_in_file_manager_impl(&storage, &revealer, 999_999).unwrap_err();
+    assert_eq!(missing_err.code, ErrorCode::NotFound);
+    assert!(revealer.revealed_paths().is_empty());
+
+    // 2. Valid indexed file -> reveals canonical path inside managed dir
+    reveal_in_file_manager_impl(&storage, &revealer, file.id).unwrap();
+    let revealed = revealer.revealed_paths();
+    assert_eq!(revealed.len(), 1);
+    assert_eq!(revealed[0], std::fs::canonicalize(&file_path).unwrap());
+
+    // 3. Excluded file -> NotFound and nothing revealed
+    add_exclusion_impl(&storage, None, dir.id, ExclusionKind::Dir, "sub".into()).unwrap();
+    let excluded_err = reveal_in_file_manager_impl(&storage, &revealer, file.id).unwrap_err();
+    assert_eq!(excluded_err.code, ErrorCode::NotFound);
+    assert_eq!(revealer.revealed_paths().len(), 1);
+
+    // 4. Traversal rel_path injected into DB -> OutOfScope
+    storage
+        .write(|conn| {
+            conn.execute(
+                "UPDATE files SET excluded = 0, rel_path = '../outside.xmind' WHERE id = ?1",
+                rusqlite::params![file.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let traversal_err = reveal_in_file_manager_impl(&storage, &revealer, file.id).unwrap_err();
+    assert_eq!(traversal_err.code, ErrorCode::OutOfScope);
+    assert_eq!(revealer.revealed_paths().len(), 1);
+
+    // 5. Safe explorer.exe /select,"<abs_path>" formatting strips \\?\ and rejects quotes/newlines
+    assert_eq!(
+        strip_verbatim_prefix(std::path::Path::new(r"\\?\C:\maps\sub\demo.xmind")),
+        PathBuf::from(r"C:\maps\sub\demo.xmind")
+    );
+    assert_eq!(
+        strip_verbatim_prefix(std::path::Path::new(r"\\?\UNC\server\share\demo.xmind")),
+        PathBuf::from(r"\\server\share\demo.xmind")
+    );
+    assert_eq!(
+        build_windows_explorer_select_arg(std::path::Path::new(r"\\?\C:\maps\sub\team plan.xmind"))
+            .unwrap(),
+        r#"/select,"C:\maps\sub\team plan.xmind""#
+    );
+    assert_eq!(
+        build_windows_explorer_select_arg(std::path::Path::new("C:\\bad\"path.xmind"))
+            .unwrap_err()
+            .code,
+        ErrorCode::OutOfScope
+    );
+
+    let _ = std::fs::remove_dir_all(&ws);
 }

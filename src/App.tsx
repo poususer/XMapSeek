@@ -16,9 +16,11 @@ import { useToast } from './hooks/useToast';
 import { useWorkspace } from './hooks/useWorkspace';
 import { ipc } from './lib/ipc';
 import type { Capsule, Hit, Id, PathFilter, SearchMode } from './lib/types';
+import { copyPlainText } from './utils/clipboard';
 import { resolveEscapeLayer } from './utils/escape';
 import { describeLocate, errorText } from './utils/labels';
-import { hideWindow, onWindowShown } from './utils/tauriWindow';
+import { hideWindow, inTauri, onWindowShown } from './utils/tauriWindow';
+import { displayFileName } from './utils/text';
 
 export function App() {
   const { toast, show } = useToast();
@@ -124,6 +126,43 @@ export function App() {
     [busy, finish, pushRecent, query, show],
   );
 
+  const revealHit = useCallback(
+    async (h: Hit | null) => {
+      if (!h || busy) return;
+      try {
+        await ipc.revealInFileManager(h.fileId);
+        if (!inTauri()) {
+          show('warn', '浏览器预览模式暂不支持打开本地资源管理器，请在桌面端使用');
+        } else {
+          show('ok', `已在资源管理器中显示「${displayFileName(h.fileName)}」`);
+        }
+      } catch (err) {
+        show('error', errorText(err));
+      }
+    },
+    [busy, show],
+  );
+
+  const copyPlainHitText = useCallback(
+    async (text: string, label: string) => {
+      const ok = await copyPlainText(text);
+      if (ok) {
+        show('ok', `已复制${label}`);
+      } else {
+        show('error', '写入剪贴板失败，请检查系统剪贴板权限后重试');
+      }
+    },
+    [show],
+  );
+
+  const filterByCapsule = useCallback(
+    (c: Capsule) => {
+      setScope([capsuleKey(c)]);
+      show('ok', `已筛选至「${c.displayName}」`);
+    },
+    [show],
+  );
+
   const toggleSettings = useCallback(() => setSettingsOpen((v) => !v), []);
   const closeSettings = useCallback(() => setSettingsOpen(false), []);
 
@@ -145,8 +184,6 @@ export function App() {
         else if (layer === 'queryOrScope') {
           setQuery('');
           setScope([]);
-        } else {
-          void hideWindow();
         }
         return;
       }
@@ -277,8 +314,15 @@ export function App() {
               query={trimmed}
               selected={selected}
               stale={search.loading}
+              locateOn={locateOn}
+              directories={ws.directories}
+              capsules={ws.capsules}
               onSelect={setSelected}
-              onOpen={(i) => void openHit(hits[i] ?? null)}
+              onOpen={(target) => void openHit(target)}
+              onCopyBranch={(target) => void copyHit(target)}
+              onRevealFile={(target) => void revealHit(target)}
+              onCopyText={(text, label) => void copyPlainHitText(text, label)}
+              onFilterCapsule={filterByCapsule}
               onExcludeFile={excludeFile}
               onExcludeSubdir={excludeSubdir}
             />

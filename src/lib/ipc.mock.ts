@@ -729,6 +729,10 @@ export function createMockIpc(): IpcClient {
       };
     },
 
+    async revealInFileManager(fileId: Id): Promise<void> {
+      requireVisibleFile(fileId);
+    },
+
     async getIndexingStatus(): Promise<IndexingStatus> {
       const embedPending = files
         .filter((f) => !isFileExcluded(f))

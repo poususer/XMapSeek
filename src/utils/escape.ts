@@ -1,4 +1,4 @@
-export type EscapeLayer = 'contextMenu' | 'settings' | 'queryOrScope' | 'hideWindow';
+export type EscapeLayer = 'contextMenu' | 'settings' | 'queryOrScope' | 'none';
 
 export interface EscapeLayerState {
   contextMenuOpen: boolean;
@@ -6,12 +6,12 @@ export interface EscapeLayerState {
   hasQueryOrScope: boolean;
 }
 
-/** 分层 Esc 优先级：右键上下文菜单 > 设置浮层 > 清空搜索词/筛选 > 隐藏窗口 */
+/** 分层 Esc 优先级：右键上下文菜单 > 设置浮层 > 清空搜索词/筛选 > 保持窗口可见 */
 export function resolveEscapeLayer(state: EscapeLayerState): EscapeLayer {
   if (state.contextMenuOpen) return 'contextMenu';
   if (state.settingsOpen) return 'settings';
   if (state.hasQueryOrScope) return 'queryOrScope';
-  return 'hideWindow';
+  return 'none';
 }
 
 export interface KeydownTarget {

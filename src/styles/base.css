@@ -119,6 +119,11 @@ button:disabled {
   color: var(--err);
   background: color-mix(in srgb, var(--err) 12%, transparent);
 }
+.ui-iconbtn--mini {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+}
 
 .ui-switch {
   position: relative;

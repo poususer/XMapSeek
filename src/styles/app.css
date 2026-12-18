@@ -227,8 +227,12 @@
   padding: 9px 12px 10px 14px;
   border-radius: 12px;
   cursor: default;
+  transition: background 0.14s var(--ease);
   animation: row-in 0.3s var(--ease) both;
   animation-delay: calc(var(--i, 0) * 22ms);
+}
+.row:hover:not(.is-selected) {
+  background: color-mix(in srgb, var(--text) 4%, transparent);
 }
 @keyframes row-in {
   from {
@@ -299,6 +303,38 @@
   gap: 5px;
   flex: none;
   padding-top: 2px;
+  transition: opacity 0.14s var(--ease);
+}
+.row:hover .row__side,
+.row.is-selected .row__side,
+.row:focus-within .row__side {
+  opacity: 0;
+}
+.row__quick {
+  position: absolute;
+  top: 8px;
+  right: 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  background: var(--raised);
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  box-shadow: 0 4px 12px -4px rgba(0, 0, 0, 0.16);
+  opacity: 0;
+  pointer-events: none;
+  transform: translateX(4px);
+  transition:
+    opacity 0.15s var(--ease),
+    transform 0.18s var(--ease);
+}
+.row:hover .row__quick,
+.row.is-selected .row__quick,
+.row:focus-within .row__quick {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateX(0);
 }
 .row__num {
   width: 18px;
@@ -373,10 +409,20 @@
 }
 .ctxmenu--float {
   position: fixed;
-  min-width: 190px;
-  max-width: 260px;
+  min-width: 224px;
+  max-width: min(296px, calc(100vw - 16px));
+  overflow-y: auto;
   display: grid;
   gap: 2px;
+}
+.ctxmenu__group {
+  display: grid;
+  gap: 2px;
+}
+.ctxmenu__sep {
+  height: 1px;
+  margin: 3px 4px;
+  background: var(--line);
 }
 .ctxmenu--pop {
   position: fixed;
@@ -426,6 +472,17 @@
   background: transparent;
   border: 0;
   border-radius: 7px;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.ctxmenu__item > svg {
+  flex: none;
+  opacity: 0.82;
+}
+.ctxmenu__item > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .ctxmenu__item:hover {
   background: var(--accent-soft);

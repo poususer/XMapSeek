@@ -109,6 +109,7 @@ export const realIpc: IpcClient = {
     callInvoke<CopyBranchResult>('copy_branch_markdown', { fileId, topicId }),
   openFileAndLocate: (fileId: Id, topicId: string, locate: boolean) =>
     callInvoke<LocateResult>('open_file_and_locate', { fileId, topicId, locate }),
+  revealInFileManager: (fileId: Id) => callInvoke<void>('reveal_in_file_manager', { fileId }),
   getIndexingStatus: () => callInvoke<IndexingStatus>('get_indexing_status'),
   getSemanticStatus: () => callInvoke<SemanticStatus>('get_semantic_status'),
   configureSemantic: (config: SemanticConfig) =>
@@ -147,6 +148,7 @@ export const ipc: IpcClient = {
   copyBranchMarkdown: (fileId, topicId) => getIpcClient().copyBranchMarkdown(fileId, topicId),
   openFileAndLocate: (fileId, topicId, locate) =>
     getIpcClient().openFileAndLocate(fileId, topicId, locate),
+  revealInFileManager: (fileId) => getIpcClient().revealInFileManager(fileId),
   getIndexingStatus: () => getIpcClient().getIndexingStatus(),
   getSemanticStatus: () => getIpcClient().getSemanticStatus(),
   configureSemantic: (config) => getIpcClient().configureSemantic(config),

@@ -1232,9 +1232,9 @@ fn apply_window_action(app: &tauri::AppHandle, action: WindowAction) {
 }
 
 fn build_tray_icon(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
-    let show_item = MenuItemBuilder::with_id("show", "Show XMapSeek").build(app)?;
-    let hide_item = MenuItemBuilder::with_id("hide", "Hide Window").build(app)?;
-    let quit_item = MenuItemBuilder::with_id("quit", "Quit").build(app)?;
+    let show_item = MenuItemBuilder::with_id("show", "显示窗口").build(app)?;
+    let hide_item = MenuItemBuilder::with_id("hide", "隐藏窗口").build(app)?;
+    let quit_item = MenuItemBuilder::with_id("quit", "退出 XMapSeek").build(app)?;
     let menu = MenuBuilder::new(app)
         .items(&[&show_item, &hide_item, &quit_item])
         .build()?;
@@ -1432,6 +1432,7 @@ pub fn run() {
             commands::tree::get_outline,
             commands::tree::copy_branch_markdown,
             commands::tree::open_file_and_locate,
+            commands::tree::reveal_in_file_manager,
             commands::semantic::get_semantic_status,
             commands::semantic::configure_semantic,
             commands::semantic::set_api_key,

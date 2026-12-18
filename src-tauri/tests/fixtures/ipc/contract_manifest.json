@@ -18,6 +18,7 @@
     "get_outline",
     "copy_branch_markdown",
     "open_file_and_locate",
+    "reveal_in_file_manager",
     "get_indexing_status",
     "get_semantic_status",
     "configure_semantic",
