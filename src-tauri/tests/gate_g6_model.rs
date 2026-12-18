@@ -773,3 +773,153 @@ fn revoking_consent_aborts_inflight_openai_http_request_and_probe_immediately() 
     handle.join().unwrap();
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn failed_config_update_keeps_active_openai_embedder_and_signal_usable() {
+    let ws = temp_workspace("xms_g6_failed_update_keeps_openai");
+    let (base_url, openai_hits, stop, handle) = spawn_g6_server(vec![], valid_tokenizer_bytes());
+    let storage = Storage::open(&ws.join("failed_update.db")).unwrap();
+    let ks = Arc::new(MemoryKeystore::new());
+    ks.set_api_key("sk-failed-update-test").unwrap();
+    let mgr = SemanticManager::with_dependencies(
+        storage,
+        ws.join("models"),
+        ModelManifest::load_embedded().unwrap(),
+        ks,
+        Arc::new(NoopManagerSink),
+        WorkerConfig {
+            idle_poll_interval: Duration::from_millis(20),
+            ..Default::default()
+        },
+        DownloadConfig {
+            skip_ort_trial_load_for_unit_test: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let openai_cfg = SemanticConfig {
+        provider: SemanticProvider::Openai,
+        onnx_tier: None,
+        base_url: Some(format!("{base_url}/v1")),
+        model: Some("text-embedding-3-small".into()),
+        cloud_consent: Some(true),
+    };
+    assert!(mgr.configure(openai_cfg.clone()).unwrap().ready);
+    let before = mgr.runtime_snapshot();
+    let model_id = before.model_id.clone();
+
+    // Validation failures (empty Ollama model / non-HTTPS remote OpenAI endpoint) must not touch
+    // the committed OpenAI generation.
+    let bad_ollama = SemanticConfig {
+        provider: SemanticProvider::Ollama,
+        onnx_tier: None,
+        base_url: None,
+        model: Some("   ".into()),
+        cloud_consent: None,
+    };
+    assert!(mgr.configure(bad_ollama).is_err());
+    let bad_openai = SemanticConfig {
+        base_url: Some("http://example.invalid/v1".into()),
+        ..openai_cfg.clone()
+    };
+    assert!(mgr.configure(bad_openai).is_err());
+
+    let after = mgr.runtime_snapshot();
+    assert_eq!(after.config.provider, SemanticProvider::Openai);
+    assert_eq!(after.model_id, model_id);
+    let embedder = after
+        .embedder
+        .expect("openai embedder must survive failed updates");
+    let hits_before = openai_hits.load(Ordering::SeqCst);
+    // A cancelled signal would yield `Cancelled` without a single outbound request.
+    let vecs = embedder
+        .embed(Purpose::Query, &["still alive".to_string()])
+        .expect("old OpenAI embedder must still be usable after a failed config update");
+    assert_eq!(vecs.len(), 1);
+    assert!(openai_hits.load(Ordering::SeqCst) > hits_before);
+    assert!(mgr.get_status().unwrap().ready);
+
+    mgr.shutdown();
+    stop.store(true, Ordering::SeqCst);
+    handle.join().unwrap();
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn concurrent_probes_never_send_after_consent_revocation_takes_effect() {
+    let ws = temp_workspace("xms_g6_probe_vs_revoke");
+    let (base_url, openai_hits, stop, handle) = spawn_g6_server(vec![], valid_tokenizer_bytes());
+    let storage = Storage::open(&ws.join("probe_race.db")).unwrap();
+    let ks = Arc::new(MemoryKeystore::new());
+    ks.set_api_key("sk-probe-race-test").unwrap();
+    let mgr = Arc::new(
+        SemanticManager::with_dependencies(
+            storage,
+            ws.join("models"),
+            ModelManifest::load_embedded().unwrap(),
+            ks,
+            Arc::new(NoopManagerSink),
+            WorkerConfig {
+                idle_poll_interval: Duration::from_millis(20),
+                ..Default::default()
+            },
+            DownloadConfig {
+                skip_ort_trial_load_for_unit_test: true,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let cfg = |consent: bool| SemanticConfig {
+        provider: SemanticProvider::Openai,
+        onnx_tier: None,
+        base_url: Some(format!("{base_url}/v1")),
+        model: Some("text-embedding-3-small".into()),
+        cloud_consent: Some(consent),
+    };
+    mgr.configure(cfg(true)).unwrap();
+
+    let probing = Arc::new(AtomicBool::new(true));
+    let probes: Vec<_> = (0..4)
+        .map(|_| {
+            let mgr = Arc::clone(&mgr);
+            let probing = Arc::clone(&probing);
+            thread::spawn(move || {
+                while probing.load(Ordering::SeqCst) {
+                    let _ = mgr.test_connection();
+                }
+            })
+        })
+        .collect();
+
+    // Let probes hammer the endpoint, then revoke while they are interleaving.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while openai_hits.load(Ordering::SeqCst) < 3 {
+        assert!(std::time::Instant::now() < deadline, "probes never started");
+        thread::sleep(Duration::from_millis(5));
+    }
+    mgr.configure(cfg(false)).unwrap();
+
+    // Requests already on the wire at revocation time may still be counted; let them settle.
+    thread::sleep(Duration::from_millis(250));
+    let hits_after_revoke = openai_hits.load(Ordering::SeqCst);
+    thread::sleep(Duration::from_millis(400));
+    probing.store(false, Ordering::SeqCst);
+    for p in probes {
+        p.join().unwrap();
+    }
+    assert_eq!(
+        openai_hits.load(Ordering::SeqCst),
+        hits_after_revoke,
+        "a probe sent an OpenAI request after consent revocation took effect"
+    );
+    let probe = mgr.test_connection().unwrap();
+    assert!(!probe.ok);
+    assert_eq!(openai_hits.load(Ordering::SeqCst), hits_after_revoke);
+
+    mgr.shutdown();
+    stop.store(true, Ordering::SeqCst);
+    handle.join().unwrap();
+    let _ = std::fs::remove_dir_all(&ws);
+}

@@ -6,13 +6,17 @@ use std::time::Duration;
 use fixtures::{build_xmind_json_bytes, temp_workspace, write_xmind_file, FixtureTopic};
 use notify::event::{CreateKind, ModifyKind, RenameMode};
 use notify::{Event, EventKind};
-use xmapseek_lib::commands::library::rescan_directory_impl;
+use xmapseek_lib::commands::library::{
+    remove_directory_impl, rescan_directory_impl, toggle_directory_impl,
+};
 use xmapseek_lib::dto::{
     AppNotificationEvent, DirectoryState, FilesChangedEvent, IndexingProgressEvent, IndexingState,
 };
 use xmapseek_lib::library::exclusion::add_directory_checked;
 use xmapseek_lib::library::scanner::ScannerConfig;
-use xmapseek_lib::library::watcher::{DirWatcherBackend, EventSink, LibraryWatcher, WatcherConfig};
+use xmapseek_lib::library::watcher::{
+    notify_error_kind, DirWatcherBackend, EventSink, LibraryWatcher, WatcherConfig,
+};
 use xmapseek_lib::storage::directories::get_directory;
 use xmapseek_lib::storage::files::get_file_by_key;
 use xmapseek_lib::storage::topics::list_topics_by_file;
@@ -345,4 +349,123 @@ fn watcher_watch_registration_failure_preserves_error_and_emits_notification() {
 
     watcher.shutdown();
     let _ = std::fs::remove_dir_all(&ws);
+}
+
+fn failing_watcher_with_two_dirs(
+    name: &str,
+) -> (
+    std::path::PathBuf,
+    Storage,
+    Arc<LibraryWatcher>,
+    Arc<RecordingSink>,
+    i64,
+    i64,
+) {
+    let ws = temp_workspace(name);
+    let storage = Storage::open(&ws.join("errs.db")).unwrap();
+    let mut ids = Vec::new();
+    for sub in ["maps_a", "maps_b"] {
+        let root = ws.join(sub);
+        std::fs::create_dir_all(&root).unwrap();
+        write_xmind_file(
+            &root.join("ok.xmind"),
+            &[("s1", "Main", FixtureTopic::simple("r1", "Ok"))],
+        );
+        let dir = storage
+            .write(|conn| Ok(add_directory_checked(conn, root.to_str().unwrap(), None)?.0))
+            .unwrap();
+        ids.push(dir.id);
+    }
+    let sink = Arc::new(RecordingSink::default());
+    let watcher = Arc::new(
+        LibraryWatcher::start_with_backend(
+            storage.clone(),
+            WatcherConfig {
+                debounce_ms: 80,
+                max_dirty_paths: 16,
+                scanner: ScannerConfig {
+                    sharing_retry_delays_ms: [10, 20, 30],
+                },
+            },
+            sink.clone(),
+            Box::new(FailingWatchBackend),
+        )
+        .unwrap(),
+    );
+    (ws, storage, watcher, sink, ids[0], ids[1])
+}
+
+#[test]
+fn disabling_or_removing_error_directories_recomputes_and_clears_last_error() {
+    let (ws, storage, watcher, sink, a, b) =
+        failing_watcher_with_two_dirs("xms_lib_watch_err_clear");
+    watcher.watch_and_scan_directory(a).unwrap();
+    watcher.watch_and_scan_directory(b).unwrap();
+    assert_eq!(
+        watcher.indexing_status().unwrap().last_error.as_deref(),
+        Some("IO_ERROR")
+    );
+
+    // Disabling one failing directory keeps the error: directory B is still a valid error source.
+    let events_before = sink.progress.lock().unwrap().len();
+    toggle_directory_impl(&storage, Some(&watcher), a, false).unwrap();
+    assert_eq!(
+        watcher.indexing_status().unwrap().last_error.as_deref(),
+        Some("IO_ERROR")
+    );
+
+    // Removing the last failing directory leaves no error source -> banner state is cleared and
+    // subscribers are notified with a fresh status event.
+    remove_directory_impl(&storage, Some(&watcher), b).unwrap();
+    assert_eq!(watcher.indexing_status().unwrap().last_error, None);
+    assert!(
+        sink.progress.lock().unwrap().len() > events_before,
+        "expected a refreshed indexing-progress event after error source removal"
+    );
+
+    watcher.shutdown();
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn start_all_with_no_enabled_directory_clears_stale_last_error() {
+    let (ws, storage, watcher, _sink, a, b) =
+        failing_watcher_with_two_dirs("xms_lib_watch_err_none_enabled");
+    watcher.watch_and_scan_directory(a).unwrap();
+    watcher.watch_and_scan_directory(b).unwrap();
+    assert_eq!(
+        watcher.indexing_status().unwrap().last_error.as_deref(),
+        Some("IO_ERROR")
+    );
+
+    // Directories become disabled without going through unwatch (e.g. settings changed elsewhere).
+    storage
+        .write(|conn| {
+            conn.execute("UPDATE directories SET enabled = 0", [])?;
+            Ok(())
+        })
+        .unwrap();
+    watcher.start_all_with_reporting();
+    let st = watcher.indexing_status().unwrap();
+    assert_eq!(st.state, IndexingState::Idle);
+    assert_eq!(st.last_error, None);
+
+    watcher.shutdown();
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn notify_error_kind_never_contains_local_paths() {
+    let secret = std::path::PathBuf::from("C:\\Users\\alice\\SecretMaps");
+    let err = notify::Error::path_not_found().add_path(secret.clone());
+    assert!(
+        err.to_string().contains("SecretMaps"),
+        "premise: notify's Display embeds the watched path"
+    );
+    let kind = notify_error_kind(&err);
+    assert_eq!(kind, "path_not_found");
+    assert!(!kind.contains("SecretMaps") && !kind.contains("alice"));
+
+    let io = notify::Error::io(std::io::Error::other("boom")).add_path(secret);
+    assert_eq!(notify_error_kind(&io), "io");
 }
