@@ -15,7 +15,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from playwright.sync_api import Page, sync_playwright
+from playwright.sync_api import Locator, Page, sync_playwright
 
 
 DOM_HYGIENE_JS = """() => {
@@ -112,6 +112,33 @@ def assert_hygiene(page: Page, label: str, hygiene_log: list[dict[str, Any]]) ->
         assert metrics["popScrollWidth"] <= metrics["popClientWidth"], (
             f"[{label}] Settings popover overflow: {metrics['popScrollWidth']} > {metrics['popClientWidth']}"
         )
+
+
+def assert_menu_in_viewport(
+    menu: Locator,
+    viewport_width: int,
+    viewport_height: int,
+    label: str,
+) -> None:
+    menu.evaluate(
+        """async (el) => {
+          await Promise.all(
+            el.getAnimations({ subtree: true }).map((animation) =>
+              animation.finished.catch(() => undefined)
+            )
+          );
+          await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
+        }"""
+    )
+    box = menu.bounding_box()
+    assert box is not None, f"[{label}] Context menu has no bounding box"
+    assert box["x"] >= 7.5 and box["y"] >= 7.5, f"[{label}] Context menu clipped at origin: {box}"
+    assert box["x"] + box["width"] <= viewport_width - 7.5, (
+        f"[{label}] Context menu clipped on right: {box} in {viewport_width}x{viewport_height}"
+    )
+    assert box["y"] + box["height"] <= viewport_height - 7.5, (
+        f"[{label}] Context menu clipped on bottom: {box} in {viewport_width}x{viewport_height}"
+    )
 
 
 def run_doctor(url: str, repo_root: Path) -> dict[str, Any]:
@@ -311,11 +338,7 @@ def run_e2e(url: str, out_dir: Path, repo_root: Path) -> dict[str, Any]:
         assert ctx_menu.get_by_role("group", name="打开与定位").is_visible()
         assert ctx_menu.get_by_role("group", name="多格式复制").is_visible()
         assert ctx_menu.get_by_role("group", name="筛选与屏蔽").is_visible()
-        menu_box = ctx_menu.bounding_box()
-        assert menu_box is not None
-        assert menu_box["x"] >= 0 and menu_box["y"] >= 0
-        assert menu_box["x"] + menu_box["width"] <= 960
-        assert menu_box["y"] + menu_box["height"] <= 640
+        assert_menu_in_viewport(ctx_menu, 960, 640, "result-menu-960x640")
 
         # Esc closes context menu without clearing search query
         page.keyboard.press("Escape")
@@ -343,7 +366,10 @@ def run_e2e(url: str, out_dir: Path, repo_root: Path) -> dict[str, Any]:
 
         # Context-menu exclusion on capsule & restore
         scope_group.get_by_role("button", name=re.compile(r"架构设计")).click(button="right")
-        page.get_by_role("menu").get_by_role("menuitem", name="屏蔽「架构设计」目录").click()
+        scope_menu = page.get_by_role("menu")
+        scope_menu.wait_for(timeout=10000)
+        assert_menu_in_viewport(scope_menu, 960, 640, "scope-menu-960x640")
+        scope_menu.get_by_role("menuitem", name="屏蔽「架构设计」目录").click()
         search_box.fill("swdt")
         page.get_by_role("heading", name="没找到「swdt」").wait_for(timeout=10000)
 
@@ -421,11 +447,7 @@ def run_e2e(url: str, out_dir: Path, repo_root: Path) -> dict[str, Any]:
         )
         narrow_menu = page.get_by_role("menu", name="结果操作菜单")
         narrow_menu.wait_for(timeout=10000)
-        n_menu_box = narrow_menu.bounding_box()
-        assert n_menu_box is not None
-        assert n_menu_box["x"] >= 0 and n_menu_box["y"] >= 0
-        assert n_menu_box["x"] + n_menu_box["width"] <= 640
-        assert n_menu_box["y"] + n_menu_box["height"] <= 640
+        assert_menu_in_viewport(narrow_menu, 640, 640, "result-menu-640x640")
         page.keyboard.press("Escape")
         narrow_menu.wait_for(state="detached", timeout=10000)
         assert_hygiene(page, "narrow-640x640", hygiene_log)

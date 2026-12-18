@@ -41,13 +41,13 @@ export function ScopeChips({
       setMenuPos(null);
       return;
     }
-    const rect = menuRef.current.getBoundingClientRect();
+    const { offsetWidth, offsetHeight } = menuRef.current;
     setMenuPos(
       computeMenuPosition({
         x: menu.x,
         y: menu.y,
-        width: rect.width,
-        height: rect.height,
+        width: offsetWidth,
+        height: offsetHeight,
         viewportWidth: window.innerWidth,
         viewportHeight: window.innerHeight,
       }),

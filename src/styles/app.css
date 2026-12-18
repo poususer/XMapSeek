@@ -13,7 +13,7 @@
   border-radius: var(--radius);
   box-shadow: var(--shadow-card);
   overflow: hidden;
-  animation: shell-in 0.38s var(--ease) both;
+  animation: shell-in 0.38s var(--ease);
 }
 
 @keyframes shell-in {
@@ -484,9 +484,13 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.ctxmenu__item:hover {
+.ctxmenu__item:hover:not(:disabled) {
   background: var(--accent-soft);
   color: var(--accent);
+}
+.ctxmenu__item:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
 }
 
 /* ---------- 轻提示 ---------- */

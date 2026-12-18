@@ -5,6 +5,7 @@ import { registerCaptureEscape } from '../utils/escape';
 import { matchTags } from '../utils/labels';
 import { computeMenuPosition, type MenuCoords } from '../utils/menuPosition';
 import { displayFileName, findRanges } from '../utils/text';
+import type { BusyAction } from './ActionBar';
 import { Highlight } from './ui/Highlight';
 import { Icon } from './ui/Icon';
 import { IconButton } from './ui/IconButton';
@@ -14,6 +15,7 @@ interface ResultListProps {
   query: string;
   selected: number;
   stale: boolean;
+  busy: BusyAction | null;
   locateOn: boolean;
   directories: Directory[];
   capsules: Capsule[];
@@ -36,6 +38,7 @@ export function ResultList({
   query,
   selected,
   stale,
+  busy,
   locateOn,
   directories,
   capsules,
@@ -54,6 +57,7 @@ export function ResultList({
   const [menu, setMenu] = useState<{ x: number; y: number; hit: Hit } | null>(null);
   const [menuPos, setMenuPos] = useState<MenuCoords | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const isBusy = busy !== null;
 
   const current = hits[selected];
   const currentKey = current ? hitKey(current) : null;
@@ -76,18 +80,22 @@ export function ResultList({
     };
   }, [menu]);
 
+  useEffect(() => {
+    if (isBusy) setMenu(null);
+  }, [isBusy]);
+
   useLayoutEffect(() => {
     if (!menu || !menuRef.current) {
       setMenuPos(null);
       return;
     }
-    const rect = menuRef.current.getBoundingClientRect();
+    const { offsetWidth, offsetHeight } = menuRef.current;
     setMenuPos(
       computeMenuPosition({
         x: menu.x,
         y: menu.y,
-        width: rect.width,
-        height: rect.height,
+        width: offsetWidth,
+        height: offsetHeight,
         viewportWidth: window.innerWidth,
         viewportHeight: window.innerHeight,
       }),
@@ -128,6 +136,11 @@ export function ResultList({
       ? joinLocalPath(menuDir.path, menu.hit.relPath)
       : menu.hit.relPath
     : '';
+  const runMenuAction = (action: () => void) => {
+    if (isBusy) return;
+    setMenu(null);
+    action();
+  };
 
   return (
     <>
@@ -157,6 +170,7 @@ export function ResultList({
             query={query}
             selected={i === selected}
             locateOn={locateOn}
+            busy={isBusy}
             refCb={(el) => {
               const k = hitKey(hit);
               if (el) rows.current.set(k, el);
@@ -167,6 +181,7 @@ export function ResultList({
             onCopyBranch={() => onCopyBranch(hit)}
             onContextMenu={(e) => {
               e.preventDefault();
+              if (isBusy) return;
               onSelect(i);
               setMenu({ x: e.clientX, y: e.clientY, hit });
             }}
@@ -192,11 +207,8 @@ export function ResultList({
               type="button"
               role="menuitem"
               className="ctxmenu__item"
-              onClick={() => {
-                const target = menu.hit;
-                setMenu(null);
-                onOpen(target);
-              }}
+              disabled={isBusy}
+              onClick={() => runMenuAction(() => onOpen(menu.hit))}
             >
               <Icon name="open" size={14} />
               <span>{locateOn ? '在 XMind 中打开并定位' : '在 XMind 中打开'}</span>
@@ -205,11 +217,8 @@ export function ResultList({
               type="button"
               role="menuitem"
               className="ctxmenu__item"
-              onClick={() => {
-                const target = menu.hit;
-                setMenu(null);
-                onRevealFile(target);
-              }}
+              disabled={isBusy}
+              onClick={() => runMenuAction(() => onRevealFile(menu.hit))}
             >
               <Icon name="folder" size={14} />
               <span>在资源管理器中显示文件</span>
@@ -224,11 +233,8 @@ export function ResultList({
               type="button"
               role="menuitem"
               className="ctxmenu__item"
-              onClick={() => {
-                const target = menu.hit;
-                setMenu(null);
-                onCopyBranch(target);
-              }}
+              disabled={isBusy}
+              onClick={() => runMenuAction(() => onCopyBranch(menu.hit))}
             >
               <Icon name="branch" size={14} />
               <span>复制整条分支（Markdown）</span>
@@ -237,11 +243,8 @@ export function ResultList({
               type="button"
               role="menuitem"
               className="ctxmenu__item"
-              onClick={() => {
-                const target = menu.hit;
-                setMenu(null);
-                onCopyText(target.title, '节点标题');
-              }}
+              disabled={isBusy}
+              onClick={() => runMenuAction(() => onCopyText(menu.hit.title, '节点标题'))}
             >
               <Icon name="copy" size={14} />
               <span>复制当前节点标题</span>
@@ -250,11 +253,10 @@ export function ResultList({
               type="button"
               role="menuitem"
               className="ctxmenu__item"
-              onClick={() => {
-                const target = menu.hit;
-                setMenu(null);
-                onCopyText(formatBreadcrumbPath(target), '节点路径');
-              }}
+              disabled={isBusy}
+              onClick={() =>
+                runMenuAction(() => onCopyText(formatBreadcrumbPath(menu.hit), '节点路径'))
+              }
             >
               <Icon name="outline" size={14} />
               <span>复制节点路径（面包屑）</span>
@@ -263,11 +265,8 @@ export function ResultList({
               type="button"
               role="menuitem"
               className="ctxmenu__item"
-              onClick={() => {
-                const fullPath = menuFullPath;
-                setMenu(null);
-                onCopyText(fullPath, '文件完整路径');
-              }}
+              disabled={isBusy}
+              onClick={() => runMenuAction(() => onCopyText(menuFullPath, '文件完整路径'))}
             >
               <Icon name="file" size={14} />
               <span>复制文件完整路径</span>
@@ -339,6 +338,7 @@ interface RowProps {
   query: string;
   selected: boolean;
   locateOn: boolean;
+  busy: boolean;
   refCb: (el: HTMLLIElement | null) => void;
   onSelect: () => void;
   onOpen: () => void;
@@ -352,6 +352,7 @@ function ResultRow({
   query,
   selected,
   locateOn,
+  busy,
   refCb,
   onSelect,
   onOpen,
@@ -409,8 +410,10 @@ function ResultRow({
           className="ui-iconbtn--mini"
           label={`复制「${hit.title}」分支`}
           title="复制分支"
+          disabled={busy}
           onClick={(e) => {
             e.stopPropagation();
+            if (busy) return;
             onCopyBranch();
           }}
           onDoubleClick={(e) => e.stopPropagation()}
@@ -421,8 +424,10 @@ function ResultRow({
           className="ui-iconbtn--mini"
           label={`在 XMind 中打开「${fileLabel}」`}
           title={locateOn ? '打开并定位' : '在 XMind 打开'}
+          disabled={busy}
           onClick={(e) => {
             e.stopPropagation();
+            if (busy) return;
             onOpen();
           }}
           onDoubleClick={(e) => e.stopPropagation()}

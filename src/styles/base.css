@@ -104,6 +104,10 @@ button:disabled {
     color 0.15s,
     transform 0.15s var(--spring);
 }
+.ui-iconbtn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
 .ui-iconbtn:hover:not(:disabled) {
   background: var(--accent-soft);
   color: var(--text);

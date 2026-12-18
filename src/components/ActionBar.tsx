@@ -4,12 +4,14 @@ import { isMac } from '../utils/text';
 import { Icon } from './ui/Icon';
 import { Kbd } from './ui/Kbd';
 
+export type BusyAction = 'open' | 'copy' | 'reveal' | 'text-copy';
+
 interface ActionBarProps {
   hit: Hit | null;
   total: number;
   tookMs: number;
   degraded: DegradedReason | null;
-  busy: 'open' | 'copy' | null;
+  busy: BusyAction | null;
   locateOn: boolean;
   onOpen: () => void;
   onCopy: () => void;

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ActionBar } from './components/ActionBar';
+import { ActionBar, type BusyAction } from './components/ActionBar';
 import { BranchPreview, type PreviewMode } from './components/BranchPreview';
 import { Home, NoResult } from './components/Home';
 import { ResultList } from './components/ResultList';
@@ -22,6 +22,20 @@ import { describeLocate, errorText } from './utils/labels';
 import { hideWindow, inTauri, onWindowShown } from './utils/tauriWindow';
 import { displayFileName } from './utils/text';
 
+export async function runExclusiveAction(
+  lock: { current: boolean },
+  task: () => Promise<void>,
+): Promise<boolean> {
+  if (lock.current) return false;
+  lock.current = true;
+  try {
+    await task();
+    return true;
+  } finally {
+    lock.current = false;
+  }
+}
+
 export function App() {
   const { toast, show } = useToast();
   const ws = useWorkspace(show);
@@ -33,7 +47,8 @@ export function App() {
   const [selected, setSelected] = useState(0);
   const [previewMode, setPreviewMode] = useState<PreviewMode>('local');
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [busy, setBusy] = useState<'open' | 'copy' | null>(null);
+  const [busy, setBusy] = useState<BusyAction | null>(null);
+  const busyLock = useRef(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const settingsOpenRef = useRef(settingsOpen);
   settingsOpenRef.current = settingsOpen;
@@ -87,72 +102,87 @@ export function App() {
     if (prefs.autoHide) window.setTimeout(() => void hideWindow(), 380);
   }, [prefs.autoHide]);
 
+  const runBusy = useCallback(
+    (kind: BusyAction, task: () => Promise<void>) =>
+      runExclusiveAction(busyLock, async () => {
+        setBusy(kind);
+        try {
+          await task();
+        } finally {
+          setBusy(null);
+        }
+      }),
+    [],
+  );
+
   const openHit = useCallback(
     async (h: Hit | null) => {
-      if (!h || busy) return;
-      setBusy('open');
-      try {
-        const r = await ipc.openFileAndLocate(h.fileId, h.topicId, locateOn);
-        const fb = describeLocate(r);
-        show(fb.tone, fb.text);
-        if (r.opened) {
-          pushRecent(query);
-          finish();
+      if (!h) return;
+      await runBusy('open', async () => {
+        try {
+          const r = await ipc.openFileAndLocate(h.fileId, h.topicId, locateOn);
+          const fb = describeLocate(r);
+          show(fb.tone, fb.text);
+          if (r.opened) {
+            pushRecent(query);
+            finish();
+          }
+        } catch (err) {
+          show('error', errorText(err));
         }
-      } catch (err) {
-        show('error', errorText(err));
-      } finally {
-        setBusy(null);
-      }
+      });
     },
-    [busy, finish, locateOn, pushRecent, query, show],
+    [finish, locateOn, pushRecent, query, runBusy, show],
   );
 
   const copyHit = useCallback(
     async (h: Hit | null) => {
-      if (!h || busy) return;
-      setBusy('copy');
-      try {
-        const r = await ipc.copyBranchMarkdown(h.fileId, h.topicId);
-        show('ok', `已复制「${h.title}」整条分支 · 共 ${r.nodeCount} 个节点`);
-        pushRecent(query);
-        finish();
-      } catch (err) {
-        show('error', errorText(err));
-      } finally {
-        setBusy(null);
-      }
+      if (!h) return;
+      await runBusy('copy', async () => {
+        try {
+          const r = await ipc.copyBranchMarkdown(h.fileId, h.topicId);
+          show('ok', `已复制「${h.title}」整条分支 · 共 ${r.nodeCount} 个节点`);
+          pushRecent(query);
+          finish();
+        } catch (err) {
+          show('error', errorText(err));
+        }
+      });
     },
-    [busy, finish, pushRecent, query, show],
+    [finish, pushRecent, query, runBusy, show],
   );
 
   const revealHit = useCallback(
     async (h: Hit | null) => {
-      if (!h || busy) return;
-      try {
-        await ipc.revealInFileManager(h.fileId);
-        if (!inTauri()) {
-          show('warn', '浏览器预览模式暂不支持打开本地资源管理器，请在桌面端使用');
-        } else {
-          show('ok', `已在资源管理器中显示「${displayFileName(h.fileName)}」`);
+      if (!h) return;
+      await runBusy('reveal', async () => {
+        try {
+          await ipc.revealInFileManager(h.fileId);
+          if (!inTauri()) {
+            show('warn', '浏览器预览模式暂不支持打开本地资源管理器，请在桌面端使用');
+          } else {
+            show('ok', `已在资源管理器中显示「${displayFileName(h.fileName)}」`);
+          }
+        } catch (err) {
+          show('error', errorText(err));
         }
-      } catch (err) {
-        show('error', errorText(err));
-      }
+      });
     },
-    [busy, show],
+    [runBusy, show],
   );
 
   const copyPlainHitText = useCallback(
     async (text: string, label: string) => {
-      const ok = await copyPlainText(text);
-      if (ok) {
-        show('ok', `已复制${label}`);
-      } else {
-        show('error', '写入剪贴板失败，请检查系统剪贴板权限后重试');
-      }
+      await runBusy('text-copy', async () => {
+        const ok = await copyPlainText(text);
+        if (ok) {
+          show('ok', `已复制${label}`);
+        } else {
+          show('error', '写入剪贴板失败，请检查系统剪贴板权限后重试');
+        }
+      });
     },
-    [show],
+    [runBusy, show],
   );
 
   const filterByCapsule = useCallback(
@@ -314,6 +344,7 @@ export function App() {
               query={trimmed}
               selected={selected}
               stale={search.loading}
+              busy={busy}
               locateOn={locateOn}
               directories={ws.directories}
               capsules={ws.capsules}
