@@ -43,7 +43,7 @@ pub struct NewTopic {
 }
 
 pub fn insert_topic(conn: &Connection, topic: &NewTopic) -> Result<i64, AppError> {
-    conn.execute(
+    let mut stmt = conn.prepare_cached(
         "INSERT INTO topics(
             file_id, topic_id, parent_topic_id, sheet_id, sheet_title,
             sheet_ordinal, kind, title, notes_plain, labels_json,
@@ -53,24 +53,24 @@ pub fn insert_topic(conn: &Connection, topic: &NewTopic) -> Result<i64, AppError
             ?6, ?7, ?8, ?9, ?10,
             ?11, ?12, ?13, ?14, ?15
          )",
-        params![
-            topic.file_id,
-            topic.topic_id,
-            topic.parent_topic_id,
-            topic.sheet_id,
-            topic.sheet_title,
-            topic.sheet_ordinal,
-            topic.kind,
-            topic.title,
-            topic.notes_plain,
-            topic.labels_json,
-            topic.depth,
-            topic.sort_order,
-            topic.breadcrumb,
-            topic.lex_hash,
-            topic.embed_hash,
-        ],
     )?;
+    stmt.execute(params![
+        topic.file_id,
+        topic.topic_id,
+        topic.parent_topic_id,
+        topic.sheet_id,
+        topic.sheet_title,
+        topic.sheet_ordinal,
+        topic.kind,
+        topic.title,
+        topic.notes_plain,
+        topic.labels_json,
+        topic.depth,
+        topic.sort_order,
+        topic.breadcrumb,
+        topic.lex_hash,
+        topic.embed_hash,
+    ])?;
     Ok(conn.last_insert_rowid())
 }
 
@@ -89,22 +89,22 @@ pub fn update_topic_structure(
     conn: &Connection,
     update: &TopicStructureUpdate<'_>,
 ) -> Result<(), AppError> {
-    conn.execute(
+    let mut stmt = conn.prepare_cached(
         "UPDATE topics
          SET parent_topic_id = ?2, sheet_id = ?3, sheet_title = ?4, sheet_ordinal = ?5,
              depth = ?6, sort_order = ?7, breadcrumb = ?8
          WHERE id = ?1",
-        params![
-            update.topic_pk,
-            update.parent_topic_id,
-            update.sheet_id,
-            update.sheet_title,
-            update.sheet_ordinal,
-            update.depth,
-            update.sort_order,
-            update.breadcrumb,
-        ],
     )?;
+    stmt.execute(params![
+        update.topic_pk,
+        update.parent_topic_id,
+        update.sheet_id,
+        update.sheet_title,
+        update.sheet_ordinal,
+        update.depth,
+        update.sort_order,
+        update.breadcrumb,
+    ])?;
     Ok(())
 }
 
@@ -113,35 +113,35 @@ pub fn update_topic_content(
     topic_pk: i64,
     topic: &NewTopic,
 ) -> Result<(), AppError> {
-    conn.execute(
+    let mut stmt = conn.prepare_cached(
         "UPDATE topics
          SET parent_topic_id = ?2, sheet_id = ?3, sheet_title = ?4, sheet_ordinal = ?5,
              kind = ?6, title = ?7, notes_plain = ?8, labels_json = ?9,
              depth = ?10, sort_order = ?11, breadcrumb = ?12,
              lex_hash = ?13, embed_hash = ?14
          WHERE id = ?1",
-        params![
-            topic_pk,
-            topic.parent_topic_id,
-            topic.sheet_id,
-            topic.sheet_title,
-            topic.sheet_ordinal,
-            topic.kind,
-            topic.title,
-            topic.notes_plain,
-            topic.labels_json,
-            topic.depth,
-            topic.sort_order,
-            topic.breadcrumb,
-            topic.lex_hash,
-            topic.embed_hash,
-        ],
     )?;
+    stmt.execute(params![
+        topic_pk,
+        topic.parent_topic_id,
+        topic.sheet_id,
+        topic.sheet_title,
+        topic.sheet_ordinal,
+        topic.kind,
+        topic.title,
+        topic.notes_plain,
+        topic.labels_json,
+        topic.depth,
+        topic.sort_order,
+        topic.breadcrumb,
+        topic.lex_hash,
+        topic.embed_hash,
+    ])?;
     Ok(())
 }
 
 pub fn list_topics_by_file(conn: &Connection, file_id: Id) -> Result<Vec<TopicRecord>, AppError> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT id, file_id, topic_id, parent_topic_id, sheet_id, sheet_title,
                 sheet_ordinal, kind, title, notes_plain, labels_json,
                 depth, sort_order, breadcrumb, lex_hash, embed_hash

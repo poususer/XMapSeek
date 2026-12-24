@@ -65,9 +65,13 @@ pub fn parse_content_xml(
     let mut in_title = false;
     let mut saw_xmap_content = false;
     let mut remaining_topics = limits.max_topics_per_file;
+    let mut event_tick = 0usize;
 
     loop {
-        check_wall_clock(started_at, limits)?;
+        if (event_tick & 0xFF) == 0 {
+            check_wall_clock(started_at, limits)?;
+        }
+        event_tick = event_tick.wrapping_add(1);
         match reader.read_event() {
             Ok(Event::DocType(_)) => {
                 return Err(AppError::new(

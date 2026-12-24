@@ -12,10 +12,12 @@ use crate::search::lexical::encode::{
 use crate::search::lexical::fold::{find_utf16_ranges, first_char_offset, fold_text};
 use crate::search::lexical::pinyin::{find_pinyin_utf16_ranges, title_to_pinyin};
 use crate::search::retriever::{RankedNode, Retriever, ScopedQuery};
+use crate::search::scope::{
+    build_scope_sql, build_snippet, parse_labels_json, split_breadcrumb, ScopeSql,
+};
 
 pub const CHANNEL_CANDIDATE_LIMIT: usize = 2000;
 const FETCH_CHUNK_SIZE: usize = 400;
-const SNIPPET_MAX_CHARS: usize = 160;
 
 #[derive(Debug, Clone)]
 pub struct LexicalRetrievalOutput {
@@ -44,47 +46,6 @@ impl<'a> LexicalRetriever<'a> {
 impl<'a> Retriever for LexicalRetriever<'a> {
     fn retrieve(&self, q: &ScopedQuery<'_>) -> Result<Vec<RankedNode>, AppError> {
         Ok(self.retrieve_detailed(q)?.nodes)
-    }
-}
-
-struct ScopeSql {
-    where_clause: String,
-    params: Vec<SqlValue>,
-}
-
-fn build_scope_sql(path_filters: Option<&[PathFilter]>, file_id: Option<Id>) -> ScopeSql {
-    let mut clauses = vec![
-        "d.enabled = 1".to_string(),
-        "f.excluded = 0".to_string(),
-        "f.status != 'failed'".to_string(),
-    ];
-    let mut params: Vec<SqlValue> = Vec::new();
-
-    if let Some(fid) = file_id {
-        clauses.push("f.id = ?".to_string());
-        params.push(SqlValue::Integer(fid));
-    }
-
-    if let Some(filters) = path_filters {
-        if !filters.is_empty() {
-            let mut or_parts = Vec::with_capacity(filters.len());
-            for pf in filters {
-                if let Some(ref subdir) = pf.subdir {
-                    or_parts.push("(f.dir_id = ? AND f.subdir = ?)".to_string());
-                    params.push(SqlValue::Integer(pf.dir_id));
-                    params.push(SqlValue::Text(subdir.to_lowercase()));
-                } else {
-                    or_parts.push("f.dir_id = ?".to_string());
-                    params.push(SqlValue::Integer(pf.dir_id));
-                }
-            }
-            clauses.push(format!("({})", or_parts.join(" OR ")));
-        }
-    }
-
-    ScopeSql {
-        where_clause: clauses.join(" AND "),
-        params,
     }
 }
 
@@ -153,7 +114,8 @@ pub fn count_eligible_in_scope(
          WHERE {}",
         scope.where_clause
     );
-    let count: i64 = conn.query_row(&sql, params_from_iter(scope.params), |r| r.get(0))?;
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let count: i64 = stmt.query_row(params_from_iter(scope.params), |r| r.get(0))?;
     Ok(count.max(0) as u64)
 }
 
@@ -298,7 +260,7 @@ fn query_fts_channel(
     sql: &str,
     params: Vec<SqlValue>,
 ) -> Result<Vec<i64>, rusqlite::Error> {
-    let mut stmt = conn.prepare(sql)?;
+    let mut stmt = conn.prepare_cached(sql)?;
     let rows = stmt.query_map(params_from_iter(params), |row| row.get(0))?;
     let mut out = Vec::new();
     for row in rows {
@@ -372,7 +334,7 @@ fn fetch_candidates_by_pks(
              JOIN topic_lex lx ON lx.topic_pk = t.id
              WHERE t.id IN ({placeholders})"
         );
-        let mut stmt = conn.prepare(&sql)?;
+        let mut stmt = conn.prepare_cached(&sql)?;
         let rows = stmt.query_map(
             params_from_iter(chunk.iter().copied().map(SqlValue::Integer)),
             map_candidate_row,
@@ -408,7 +370,7 @@ fn fetch_all_scoped_rows_for_fallback(
          ORDER BY t.id ASC",
         scope.where_clause
     );
-    let mut stmt = conn.prepare(&sql)?;
+    let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt.query_map(params_from_iter(scope.params.clone()), map_candidate_row)?;
     let mut out = Vec::new();
     for (idx, row) in rows.enumerate() {
@@ -496,14 +458,6 @@ fn verify_and_score_row(
         Vec::new()
     };
 
-    let snippet = build_snippet(&row.notes_plain);
-    let labels: Vec<String> = serde_json::from_str(&row.labels_json).unwrap_or_default();
-    let breadcrumb: Vec<String> = if row.breadcrumb.is_empty() {
-        Vec::new()
-    } else {
-        row.breadcrumb.split('\x1F').map(str::to_string).collect()
-    };
-
     let score = (tier.base_score()
         - (first_pos as f64) * 0.01
         - (field_len as f64) * 0.0001
@@ -524,27 +478,14 @@ fn verify_and_score_row(
             topic_id: row.topic_id,
             title: row.title,
             title_ranges,
-            snippet,
-            labels,
+            snippet: build_snippet(&row.notes_plain),
+            labels: parse_labels_json(&row.labels_json),
             sheet_title: row.sheet_title,
-            breadcrumb,
+            breadcrumb: split_breadcrumb(&row.breadcrumb),
             depth: row.depth.max(0) as u32,
             matched_by,
             score,
             rank: 0,
         },
     })
-}
-
-fn build_snippet(notes_plain: &str) -> String {
-    if notes_plain.is_empty() {
-        return String::new();
-    }
-    let mut chars = notes_plain.chars();
-    let truncated: String = chars.by_ref().take(SNIPPET_MAX_CHARS).collect();
-    if chars.next().is_some() {
-        format!("{truncated}...")
-    } else {
-        truncated
-    }
 }

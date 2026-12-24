@@ -116,7 +116,10 @@ CREATE TABLE IF NOT EXISTS settings (
 pub fn configure_connection(conn: &Connection, read_only: bool) -> Result<(), AppError> {
     conn.execute_batch(
         "PRAGMA foreign_keys = ON;
-         PRAGMA busy_timeout = 5000;",
+         PRAGMA busy_timeout = 5000;
+         PRAGMA cache_size = -16384;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA mmap_size = 67108864;",
     )?;
     if read_only {
         conn.execute_batch("PRAGMA query_only = ON;")?;

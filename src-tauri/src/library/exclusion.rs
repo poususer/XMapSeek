@@ -6,23 +6,12 @@ use rusqlite::{params, Connection};
 
 use crate::dto::{Capsule, Directory, Exclusion, ExclusionKind, Id};
 use crate::error::{AppError, ErrorCode};
+use crate::library::is_reparse_point;
 use crate::storage::directories::{get_directory, insert_or_get_directory, list_directories};
 use crate::storage::exclusions::{
     add_exclusion_and_materialize, is_segment_match, list_exclusions as dao_list_exclusions,
     remove_exclusion_and_materialize,
 };
-
-#[cfg(windows)]
-fn is_reparse_point(meta: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-}
-
-#[cfg(not(windows))]
-fn is_reparse_point(_meta: &fs::Metadata) -> bool {
-    false
-}
 
 /// Validates that `raw_path` points to a real, existing directory (never following symlinks/junctions)
 /// and normalizes it into a canonical slash-separated path string.

@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use crate::search::lexical::fold::fold_text;
-use crate::search::lexical::pinyin::title_to_pinyin;
+use crate::search::lexical::pinyin::title_to_pinyin_strings;
 use crate::storage::lex::TopicLexRecord;
 
 pub const LEX_VERSION: i32 = 1;
@@ -14,14 +14,75 @@ pub const CHANNEL_PINYIN_INIT: char = 'i';
 
 pub const LABEL_SEPARATOR: &str = "\x1F";
 
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+#[inline]
+fn push_hex6(out: &mut String, val: u32) {
+    let bytes = [
+        HEX[((val >> 20) & 0xf) as usize],
+        HEX[((val >> 16) & 0xf) as usize],
+        HEX[((val >> 12) & 0xf) as usize],
+        HEX[((val >> 8) & 0xf) as usize],
+        HEX[((val >> 4) & 0xf) as usize],
+        HEX[(val & 0xf) as usize],
+    ];
+    // SAFETY: `HEX` contains only ASCII bytes.
+    out.push_str(unsafe { std::str::from_utf8_unchecked(&bytes) });
+}
+
+#[inline]
+fn pack_unigram(prefix: char, ch: char) -> u64 {
+    ((prefix as u64) << 48) | (ch as u64)
+}
+
+#[inline]
+fn pack_bigram(prefix: char, a: char, b: char) -> u64 {
+    (1u64 << 63) | ((prefix as u64) << 48) | ((a as u64) << 21) | (b as u64)
+}
+
 #[inline]
 pub fn encode_unigram(prefix: char, ch: char) -> String {
-    format!("{prefix}{:06x}", ch as u32)
+    let mut s = String::with_capacity(7);
+    s.push(prefix);
+    push_hex6(&mut s, ch as u32);
+    s
 }
 
 #[inline]
 pub fn encode_bigram(prefix: char, a: char, b: char) -> String {
-    format!("{prefix}{:06x}{:06x}", a as u32, b as u32)
+    let mut s = String::with_capacity(13);
+    s.push(prefix);
+    push_hex6(&mut s, a as u32);
+    push_hex6(&mut s, b as u32);
+    s
+}
+
+/// Encodes folded text directly into a space-delimited FTS5 buffer without per-term heap allocations.
+fn encode_field_into_buf(prefix: char, folded: &str, out: &mut String, seen: &mut HashSet<u64>) {
+    if folded.is_empty() {
+        return;
+    }
+    let mut prev: Option<char> = None;
+    for ch in folded.chars() {
+        if seen.insert(pack_unigram(prefix, ch)) {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push(prefix);
+            push_hex6(out, ch as u32);
+        }
+        if let Some(a) = prev {
+            if seen.insert(pack_bigram(prefix, a, ch)) {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push(prefix);
+                push_hex6(out, a as u32);
+                push_hex6(out, ch as u32);
+            }
+        }
+        prev = Some(ch);
+    }
 }
 
 /// Encodes folded text into pure ASCII unigram + adjacent bigram FTS5 terms.
@@ -31,38 +92,41 @@ pub fn encode_field_terms(
     out: &mut Vec<String>,
     seen: &mut HashSet<String>,
 ) {
-    let chars: Vec<char> = folded.chars().collect();
-    for &ch in &chars {
-        let term = encode_unigram(prefix, ch);
-        if seen.insert(term.clone()) {
-            out.push(term);
+    let mut prev: Option<char> = None;
+    for ch in folded.chars() {
+        let uni = encode_unigram(prefix, ch);
+        if seen.insert(uni.clone()) {
+            out.push(uni);
         }
-    }
-    for win in chars.windows(2) {
-        let term = encode_bigram(prefix, win[0], win[1]);
-        if seen.insert(term.clone()) {
-            out.push(term);
+        if let Some(a) = prev {
+            let bi = encode_bigram(prefix, a, ch);
+            if seen.insert(bi.clone()) {
+                out.push(bi);
+            }
         }
+        prev = Some(ch);
     }
 }
 
 /// Encodes a query into FTS5 lookup terms for a given channel prefix.
 /// Single-char queries emit 1 unigram term; >=2-char queries emit adjacent bigram terms.
 pub fn encode_query_terms(prefix: char, query_folded: &str) -> Vec<String> {
-    let chars: Vec<char> = query_folded.chars().collect();
-    if chars.is_empty() {
+    let mut iter = query_folded.chars();
+    let Some(first) = iter.next() else {
         return Vec::new();
-    }
-    if chars.len() == 1 {
-        return vec![encode_unigram(prefix, chars[0])];
-    }
-    let mut terms = Vec::with_capacity(chars.len() - 1);
-    let mut seen = HashSet::with_capacity(chars.len() - 1);
-    for win in chars.windows(2) {
-        let term = encode_bigram(prefix, win[0], win[1]);
-        if seen.insert(term.clone()) {
-            terms.push(term);
+    };
+    let Some(second) = iter.next() else {
+        return vec![encode_unigram(prefix, first)];
+    };
+
+    let mut terms = Vec::with_capacity(query_folded.len());
+    let mut seen = HashSet::with_capacity(query_folded.len());
+    let mut prev = first;
+    for cur in std::iter::once(second).chain(iter) {
+        if seen.insert(pack_bigram(prefix, prev, cur)) {
+            terms.push(encode_bigram(prefix, prev, cur));
         }
+        prev = cur;
     }
     terms
 }
@@ -90,27 +154,33 @@ pub fn build_topic_lex_and_fts(
         .filter(|l| !l.is_empty())
         .collect();
     let labels_fold = labels_folded.join(LABEL_SEPARATOR);
-    let py = title_to_pinyin(title);
+    let (pinyin_full, pinyin_init) = title_to_pinyin_strings(title);
 
-    let mut terms = Vec::new();
-    let mut seen = HashSet::new();
-    encode_field_terms(CHANNEL_TITLE, &title_fold, &mut terms, &mut seen);
-    encode_field_terms(CHANNEL_NOTES, &notes_fold, &mut terms, &mut seen);
+    let est_chars = title_fold.len()
+        + notes_fold.len()
+        + labels_fold.len()
+        + pinyin_full.len()
+        + pinyin_init.len();
+    let mut fts_buf = String::with_capacity(est_chars.saturating_mul(14));
+    let mut seen: HashSet<u64> = HashSet::with_capacity(est_chars.saturating_mul(2).min(4096));
+
+    encode_field_into_buf(CHANNEL_TITLE, &title_fold, &mut fts_buf, &mut seen);
+    encode_field_into_buf(CHANNEL_NOTES, &notes_fold, &mut fts_buf, &mut seen);
     for label in &labels_folded {
-        encode_field_terms(CHANNEL_LABELS, label, &mut terms, &mut seen);
+        encode_field_into_buf(CHANNEL_LABELS, label, &mut fts_buf, &mut seen);
     }
-    encode_field_terms(CHANNEL_PINYIN_FULL, &py.full, &mut terms, &mut seen);
-    encode_field_terms(CHANNEL_PINYIN_INIT, &py.initials, &mut terms, &mut seen);
+    encode_field_into_buf(CHANNEL_PINYIN_FULL, &pinyin_full, &mut fts_buf, &mut seen);
+    encode_field_into_buf(CHANNEL_PINYIN_INIT, &pinyin_init, &mut fts_buf, &mut seen);
 
     let record = TopicLexRecord {
         topic_pk,
         title_fold,
         notes_fold,
         labels_fold,
-        pinyin_full: py.full,
-        pinyin_init: py.initials,
+        pinyin_full,
+        pinyin_init,
         lex_version: LEX_VERSION,
     };
 
-    (record, terms.join(" "))
+    (record, fts_buf)
 }

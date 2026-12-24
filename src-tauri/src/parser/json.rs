@@ -156,7 +156,9 @@ fn convert_topic(
     started_at: Instant,
     remaining_topics: &mut usize,
 ) -> Result<ParsedTopic, AppError> {
-    check_wall_clock(started_at, limits)?;
+    if (*remaining_topics & 0xFF) == 0 {
+        check_wall_clock(started_at, limits)?;
+    }
     if *remaining_topics == 0 {
         return Err(AppError::new(
             ErrorCode::ArchiveLimit,

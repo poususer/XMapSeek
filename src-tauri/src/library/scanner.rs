@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -11,17 +11,23 @@ use walkdir::WalkDir;
 
 use crate::dto::{DirectoryState, Id, IndexingProgressEvent, IndexingState};
 use crate::error::{AppError, ErrorCode};
-use crate::library::diff::{apply_file_diff, FileMetaInput};
-use crate::parser::flatten::flatten_parsed_file;
-use crate::parser::limits::ParserLimits;
+use crate::library::diff::{
+    apply_file_diff, apply_file_diff_in_tx, precompute_topics_lex, FileMetaInput,
+    PrecomputedTopicLex,
+};
+use crate::library::is_reparse_point;
+use crate::parser::flatten::{flatten_parsed_file, FlattenedTopic};
+use crate::parser::limits::{ParserLimits, MAX_CONCURRENT_PARSES};
 use crate::parser::{ParsedFormat, Parser, XmindParser};
 use crate::storage::directories::{get_directory, set_directory_state};
 use crate::storage::files::{
-    delete_file, get_file_by_key, list_files_by_dir, mark_file_status, upsert_file, UpsertFileInput,
+    delete_file, get_file_by_key, list_files_by_dir, mark_file_status, upsert_file, FileRecord,
+    UpsertFileInput,
 };
 use crate::storage::Storage;
 
 pub const CURRENT_PARSER_VERSION: i32 = 1;
+const SCAN_COMMIT_BATCH_SIZE: usize = 16;
 
 #[derive(Debug, Clone)]
 pub struct ScannerConfig {
@@ -65,18 +71,6 @@ pub enum SingleFileOutcome {
     Failed,
 }
 
-#[cfg(windows)]
-fn is_reparse_point(meta: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-}
-
-#[cfg(not(windows))]
-fn is_reparse_point(_meta: &fs::Metadata) -> bool {
-    false
-}
-
 pub fn is_xmind_file(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -99,7 +93,12 @@ pub fn compute_rel_parts(
         .components()
         .filter_map(|c| match c {
             std::path::Component::Normal(os) => {
-                Some(os.to_string_lossy().nfc().collect::<String>())
+                let lossy = os.to_string_lossy();
+                if lossy.is_ascii() {
+                    Some(lossy.into_owned())
+                } else {
+                    Some(lossy.nfc().collect::<String>())
+                }
             }
             _ => None,
         })
@@ -227,7 +226,7 @@ pub fn scan_directory(
     scan_directory_with_items(storage, dir_id, config, progress_cb, items)
 }
 
-/// Core incremental directory scanner accepting an explicit walk-item stream (also used for deterministic error tests).
+/// Core incremental directory scanner accepting an explicit walk-item stream.
 pub fn scan_directory_with_items<I>(
     storage: &Storage,
     dir_id: Id,
@@ -299,6 +298,177 @@ where
     res
 }
 
+struct FailedFilePayload {
+    existing: Option<FileRecord>,
+    rel_path: String,
+    rel_key: String,
+    subdir: String,
+    file_name: String,
+    file_stem: String,
+    file_size: i64,
+    mtime_ms: i64,
+    reason_code: String,
+}
+
+enum PreparedFileWork {
+    Unchanged,
+    TouchMeta {
+        file_id: Id,
+        file_size: i64,
+        mtime_ms: i64,
+    },
+    Remove {
+        file_id: Id,
+    },
+    Upsert {
+        meta: Box<FileMetaInput>,
+        flattened: Vec<FlattenedTopic>,
+        precomputed: Vec<PrecomputedTopicLex>,
+    },
+    Failed(Box<FailedFilePayload>),
+    Err(AppError),
+}
+
+fn prepare_file_work(
+    dir_id: Id,
+    root: &Path,
+    full_path: &Path,
+    existing: Option<&FileRecord>,
+    config: &ScannerConfig,
+) -> PreparedFileWork {
+    let Some((rel_path, rel_key, subdir, file_name, file_stem)) =
+        compute_rel_parts(root, full_path)
+    else {
+        return PreparedFileWork::Unchanged;
+    };
+
+    let sym_meta = match fs::symlink_metadata(full_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return match existing {
+                Some(rec) => PreparedFileWork::Remove { file_id: rec.id },
+                None => PreparedFileWork::Unchanged,
+            };
+        }
+        Err(err) => return PreparedFileWork::Err(AppError::from(err)),
+    };
+
+    if sym_meta.file_type().is_symlink() || is_reparse_point(&sym_meta) || !sym_meta.is_file() {
+        return PreparedFileWork::Unchanged;
+    }
+
+    let (file_size, mtime_ms) = read_size_and_mtime_ms(&sym_meta);
+    if let Some(rec) = existing {
+        if rec.file_size == file_size
+            && rec.mtime_ms == mtime_ms
+            && rec.status == "ok"
+            && rec.parser_version == CURRENT_PARSER_VERSION
+        {
+            return PreparedFileWork::Unchanged;
+        }
+    }
+
+    let bytes = match read_bytes_with_retry(full_path, config) {
+        Ok(b) => b,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return match existing {
+                Some(rec) => PreparedFileWork::Remove { file_id: rec.id },
+                None => PreparedFileWork::Unchanged,
+            };
+        }
+        Err(err) => {
+            let reason_code = if is_sharing_violation(&err) {
+                "FILE_IN_USE"
+            } else {
+                "IO_ERROR"
+            };
+            return PreparedFileWork::Failed(Box::new(FailedFilePayload {
+                existing: existing.cloned(),
+                rel_path,
+                rel_key,
+                subdir,
+                file_name,
+                file_stem,
+                file_size,
+                mtime_ms,
+                reason_code: reason_code.to_string(),
+            }));
+        }
+    };
+
+    let file_hash = sha256_hex(&bytes);
+    if let Some(rec) = existing {
+        if rec.file_hash.as_deref() == Some(file_hash.as_str())
+            && rec.status == "ok"
+            && rec.parser_version == CURRENT_PARSER_VERSION
+        {
+            return PreparedFileWork::TouchMeta {
+                file_id: rec.id,
+                file_size,
+                mtime_ms,
+            };
+        }
+    }
+
+    let limits = ParserLimits::default();
+    let parser = XmindParser::with_limits(limits);
+    let parsed = match parser.parse_bytes(&bytes) {
+        Ok(p) => p,
+        Err(err) => {
+            return PreparedFileWork::Failed(Box::new(FailedFilePayload {
+                existing: existing.cloned(),
+                rel_path,
+                rel_key,
+                subdir,
+                file_name,
+                file_stem,
+                file_size,
+                mtime_ms,
+                reason_code: err.code.as_str().to_string(),
+            }));
+        }
+    };
+
+    let flattened = match flatten_parsed_file(&file_stem, &parsed, &limits) {
+        Ok(f) => f,
+        Err(err) => {
+            return PreparedFileWork::Failed(Box::new(FailedFilePayload {
+                existing: existing.cloned(),
+                rel_path,
+                rel_key,
+                subdir,
+                file_name,
+                file_stem,
+                file_size,
+                mtime_ms,
+                reason_code: err.code.as_str().to_string(),
+            }));
+        }
+    };
+
+    let precomputed = precompute_topics_lex(&flattened);
+    let meta = FileMetaInput {
+        dir_id,
+        rel_path,
+        rel_key,
+        subdir,
+        file_name,
+        file_stem,
+        file_size,
+        mtime_ms,
+        file_hash: Some(file_hash),
+        format: format_to_str(parsed.format).to_string(),
+        parser_version: CURRENT_PARSER_VERSION,
+        sheet_count: parsed.sheets.len() as i64,
+    };
+
+    PreparedFileWork::Upsert {
+        meta: Box::new(meta),
+        flattened,
+        precomputed,
+    }
+}
+
 fn scan_reachable_dir_body<I>(
     storage: &Storage,
     dir_id: Id,
@@ -330,7 +500,6 @@ where
         match item {
             WalkItem::File(path) => discovered.push(path),
             WalkItem::Error { depth, reason: _ } => {
-                // Any directory/file walk error invalidates completeness so vanished-file cleanup cannot run.
                 walk_complete = false;
                 walk_errors += 1;
                 tracing::warn!(
@@ -378,39 +547,188 @@ where
         },
         ..Default::default()
     };
+
+    // Single upfront snapshot of existing files in this directory eliminates N per-file DB reads.
+    let existing_files = storage.read(|conn| list_files_by_dir(conn, dir_id))?;
+    let existing_by_key: HashMap<String, FileRecord> = existing_files
+        .into_iter()
+        .map(|f| (f.rel_key.clone(), f))
+        .collect();
     let mut seen_rel_keys = HashSet::with_capacity(discovered.len());
 
+    let mut items_with_keys: Vec<(usize, &PathBuf, Option<String>, Option<String>)> =
+        Vec::with_capacity(discovered.len());
     for (idx, path) in discovered.iter().enumerate() {
         if let Some((_, rel_key, _, file_name, _)) = compute_rel_parts(root, path) {
-            seen_rel_keys.insert(rel_key);
-            if let Some(cb) = progress_cb {
+            seen_rel_keys.insert(rel_key.clone());
+            items_with_keys.push((idx, path, Some(rel_key), Some(file_name)));
+        } else {
+            items_with_keys.push((idx, path, None, None));
+        }
+    }
+
+    // Parse + flatten + lex-encode in bounded parallel batches, then commit each batch in one SQLite tx.
+    let concurrency = MAX_CONCURRENT_PARSES.max(1);
+    for chunk in items_with_keys.chunks(SCAN_COMMIT_BATCH_SIZE) {
+        let prepared_batch: Vec<(usize, Option<String>, PreparedFileWork)> = if concurrency > 1
+            && chunk.len() > 1
+        {
+            let sub_chunk_size = chunk.len().div_ceil(concurrency);
+            thread::scope(|s| {
+                let mut handles = Vec::new();
+                for sub in chunk.chunks(sub_chunk_size) {
+                    let existing_ref = &existing_by_key;
+                    handles.push(s.spawn(move || {
+                        sub.iter()
+                            .map(|(idx, path, rel_key, file_name)| {
+                                let existing = rel_key.as_deref().and_then(|k| existing_ref.get(k));
+                                let work = prepare_file_work(dir_id, root, path, existing, config);
+                                (*idx, file_name.clone(), work)
+                            })
+                            .collect::<Vec<_>>()
+                    }));
+                }
+                let mut merged = Vec::with_capacity(chunk.len());
+                for h in handles {
+                    merged.extend(h.join().unwrap_or_default());
+                }
+                merged
+            })
+        } else {
+            chunk
+                .iter()
+                .map(|(idx, path, rel_key, file_name)| {
+                    let existing = rel_key.as_deref().and_then(|k| existing_by_key.get(k));
+                    let work = prepare_file_work(dir_id, root, path, existing, config);
+                    (*idx, file_name.clone(), work)
+                })
+                .collect()
+        };
+
+        for (idx, file_name, _) in &prepared_batch {
+            if let (Some(cb), Some(name)) = (progress_cb, file_name) {
                 cb(IndexingProgressEvent {
                     state: IndexingState::Indexing,
-                    current: (idx + 1) as u64,
+                    current: (*idx + 1) as u64,
                     total,
-                    current_file: Some(file_name),
+                    current_file: Some(name.clone()),
                 });
             }
         }
 
-        match index_file_path_detailed(storage, dir_id, root, path, config) {
-            Ok((SingleFileOutcome::Added, _)) => report.added += 1,
-            Ok((SingleFileOutcome::Modified, _)) => report.modified += 1,
-            Ok((SingleFileOutcome::Unchanged, _)) => report.skipped += 1,
-            Ok((SingleFileOutcome::Failed, reason)) => {
-                report.failed += 1;
-                if report.last_error.is_none() {
-                    report.last_error = Some(reason.unwrap_or_else(|| "PARSE_FAILED".to_string()));
+        let needs_db_write = prepared_batch
+            .iter()
+            .any(|(_, _, w)| !matches!(w, PreparedFileWork::Unchanged | PreparedFileWork::Err(_)));
+
+        if needs_db_write {
+            let batch_outcomes = storage.write(|conn| {
+                let tx = conn.transaction()?;
+                let mut outcomes = Vec::with_capacity(prepared_batch.len());
+                for (_, _, work) in &prepared_batch {
+                    match work {
+                        PreparedFileWork::Unchanged => {
+                            outcomes.push(Ok((SingleFileOutcome::Unchanged, None)));
+                        }
+                        PreparedFileWork::TouchMeta {
+                            file_id,
+                            file_size,
+                            mtime_ms,
+                        } => {
+                            let mut stmt = tx.prepare_cached(
+                                "UPDATE files SET file_size = ?2, mtime_ms = ?3 WHERE id = ?1",
+                            )?;
+                            stmt.execute(params![file_id, file_size, mtime_ms])?;
+                            outcomes.push(Ok((SingleFileOutcome::Unchanged, None)));
+                        }
+                        PreparedFileWork::Remove { file_id } => {
+                            tx.prepare_cached(
+                                "DELETE FROM topics_fts WHERE rowid IN (SELECT id FROM topics WHERE file_id = ?1)",
+                            )?
+                            .execute(params![file_id])?;
+                            tx.prepare_cached("DELETE FROM files WHERE id = ?1")?
+                                .execute(params![file_id])?;
+                            outcomes.push(Ok((SingleFileOutcome::Removed, None)));
+                        }
+                        PreparedFileWork::Upsert {
+                            meta,
+                            flattened,
+                            precomputed,
+                        } => {
+                            let out =
+                                apply_file_diff_in_tx(&tx, meta, flattened, Some(precomputed))?;
+                            outcomes.push(Ok((
+                                if out.is_new_file {
+                                    SingleFileOutcome::Added
+                                } else {
+                                    SingleFileOutcome::Modified
+                                },
+                                None,
+                            )));
+                        }
+                        PreparedFileWork::Failed(payload) => {
+                            record_file_failure_in_tx(
+                                &tx,
+                                payload.existing.as_ref(),
+                                dir_id,
+                                &payload.rel_path,
+                                &payload.rel_key,
+                                &payload.subdir,
+                                &payload.file_name,
+                                &payload.file_stem,
+                                payload.file_size,
+                                payload.mtime_ms,
+                                &payload.reason_code,
+                            )?;
+                            outcomes.push(Ok((
+                                SingleFileOutcome::Failed,
+                                Some(payload.reason_code.clone()),
+                            )));
+                        }
+                        PreparedFileWork::Err(err) => {
+                            outcomes.push(Err(err.clone()));
+                        }
+                    }
+                }
+                tx.commit()?;
+                Ok(outcomes)
+            })?;
+
+            for res in batch_outcomes {
+                match res {
+                    Ok((SingleFileOutcome::Added, _)) => report.added += 1,
+                    Ok((SingleFileOutcome::Modified, _)) => report.modified += 1,
+                    Ok((SingleFileOutcome::Unchanged, _)) => report.skipped += 1,
+                    Ok((SingleFileOutcome::Failed, reason)) => {
+                        report.failed += 1;
+                        if report.last_error.is_none() {
+                            report.last_error =
+                                Some(reason.unwrap_or_else(|| "PARSE_FAILED".to_string()));
+                        }
+                    }
+                    Ok((SingleFileOutcome::Removed, _)) => {}
+                    Err(err) if err.code == ErrorCode::DiskFull => return Err(err),
+                    Err(err) => {
+                        report.failed += 1;
+                        if report.last_error.is_none() {
+                            report.last_error = Some(err.code.as_str().to_string());
+                        }
+                    }
                 }
             }
-            Ok((SingleFileOutcome::Removed, _)) => {}
-            Err(err) if err.code == ErrorCode::DiskFull => {
-                return Err(err);
-            }
-            Err(err) => {
-                report.failed += 1;
-                if report.last_error.is_none() {
-                    report.last_error = Some(err.code.as_str().to_string());
+        } else {
+            for (_, _, work) in prepared_batch {
+                match work {
+                    PreparedFileWork::Unchanged => report.skipped += 1,
+                    PreparedFileWork::Err(err) if err.code == ErrorCode::DiskFull => {
+                        return Err(err);
+                    }
+                    PreparedFileWork::Err(err) => {
+                        report.failed += 1;
+                        if report.last_error.is_none() {
+                            report.last_error = Some(err.code.as_str().to_string());
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -418,14 +736,31 @@ where
 
     // Only delete vanished DB records after a complete, reachable directory walk.
     if walk_complete {
-        let existing_files = storage.read(|conn| list_files_by_dir(conn, dir_id))?;
-        for existing in existing_files {
-            if !seen_rel_keys.contains(&existing.rel_key) {
-                let deleted = storage.write(|conn| delete_file(conn, existing.id))?;
-                if deleted {
-                    report.removed += 1;
+        let vanished_ids: Vec<Id> = existing_by_key
+            .iter()
+            .filter(|(rel_key, _)| !seen_rel_keys.contains(*rel_key))
+            .map(|(_, rec)| rec.id)
+            .collect();
+        if !vanished_ids.is_empty() {
+            let removed = storage.write(|conn| {
+                let tx = conn.transaction()?;
+                let mut cnt = 0u64;
+                {
+                    let mut del_fts = tx.prepare_cached(
+                        "DELETE FROM topics_fts WHERE rowid IN (SELECT id FROM topics WHERE file_id = ?1)",
+                    )?;
+                    let mut del_file = tx.prepare_cached("DELETE FROM files WHERE id = ?1")?;
+                    for fid in &vanished_ids {
+                        del_fts.execute(params![fid])?;
+                        if del_file.execute(params![fid])? > 0 {
+                            cnt += 1;
+                        }
+                    }
                 }
-            }
+                tx.commit()?;
+                Ok(cnt)
+            })?;
+            report.removed += removed;
         }
     } else {
         tracing::warn!(
@@ -466,169 +801,70 @@ pub fn index_file_path_detailed(
     full_path: &Path,
     config: &ScannerConfig,
 ) -> Result<(SingleFileOutcome, Option<String>), AppError> {
-    let Some((rel_path, rel_key, subdir, file_name, file_stem)) =
-        compute_rel_parts(root, full_path)
-    else {
+    let Some((_, rel_key, _, _, _)) = compute_rel_parts(root, full_path) else {
         return Ok((SingleFileOutcome::Unchanged, None));
     };
-
-    let sym_meta = match fs::symlink_metadata(full_path) {
-        Ok(m) => m,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            let existing = storage.read(|conn| get_file_by_key(conn, dir_id, &rel_key))?;
-            if let Some(rec) = existing {
-                storage.write(|conn| delete_file(conn, rec.id))?;
-                return Ok((SingleFileOutcome::Removed, None));
-            }
-            return Ok((SingleFileOutcome::Unchanged, None));
-        }
-        Err(err) => return Err(AppError::from(err)),
-    };
-
-    if sym_meta.file_type().is_symlink() || is_reparse_point(&sym_meta) || !sym_meta.is_file() {
-        return Ok((SingleFileOutcome::Unchanged, None));
-    }
-
-    let (file_size, mtime_ms) = read_size_and_mtime_ms(&sym_meta);
     let existing = storage.read(|conn| get_file_by_key(conn, dir_id, &rel_key))?;
 
-    if let Some(ref rec) = existing {
-        if rec.file_size == file_size
-            && rec.mtime_ms == mtime_ms
-            && rec.status == "ok"
-            && rec.parser_version == CURRENT_PARSER_VERSION
-        {
-            return Ok((SingleFileOutcome::Unchanged, None));
+    match prepare_file_work(dir_id, root, full_path, existing.as_ref(), config) {
+        PreparedFileWork::Unchanged => Ok((SingleFileOutcome::Unchanged, None)),
+        PreparedFileWork::Remove { file_id } => {
+            storage.write(|conn| delete_file(conn, file_id))?;
+            Ok((SingleFileOutcome::Removed, None))
         }
-    }
-
-    let bytes = match read_bytes_with_retry(full_path, config) {
-        Ok(b) => b,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(rec) = existing {
-                storage.write(|conn| delete_file(conn, rec.id))?;
-                return Ok((SingleFileOutcome::Removed, None));
-            }
-            return Ok((SingleFileOutcome::Unchanged, None));
-        }
-        Err(err) => {
-            let err_code = if is_sharing_violation(&err) {
-                "FILE_IN_USE"
-            } else {
-                "IO_ERROR"
-            };
-            record_file_failure(
-                storage,
-                existing.as_ref(),
-                dir_id,
-                &rel_path,
-                &rel_key,
-                &subdir,
-                &file_name,
-                &file_stem,
-                file_size,
-                mtime_ms,
-                err_code,
-            )?;
-            return Ok((SingleFileOutcome::Failed, Some(err_code.to_string())));
-        }
-    };
-
-    let file_hash = sha256_hex(&bytes);
-    if let Some(ref rec) = existing {
-        if rec.file_hash.as_deref() == Some(file_hash.as_str())
-            && rec.status == "ok"
-            && rec.parser_version == CURRENT_PARSER_VERSION
-        {
+        PreparedFileWork::TouchMeta {
+            file_id,
+            file_size,
+            mtime_ms,
+        } => {
             storage.write(|conn| {
-                conn.execute(
+                conn.prepare_cached(
                     "UPDATE files SET file_size = ?2, mtime_ms = ?3 WHERE id = ?1",
-                    params![rec.id, file_size, mtime_ms],
-                )?;
+                )?
+                .execute(params![file_id, file_size, mtime_ms])?;
                 Ok(())
             })?;
-            return Ok((SingleFileOutcome::Unchanged, None));
+            Ok((SingleFileOutcome::Unchanged, None))
         }
+        PreparedFileWork::Upsert {
+            meta, flattened, ..
+        } => {
+            let outcome = apply_file_diff(storage, &meta, &flattened)?;
+            Ok((
+                if outcome.is_new_file {
+                    SingleFileOutcome::Added
+                } else {
+                    SingleFileOutcome::Modified
+                },
+                None,
+            ))
+        }
+        PreparedFileWork::Failed(payload) => {
+            storage.write(|conn| {
+                record_file_failure_in_tx(
+                    conn,
+                    payload.existing.as_ref(),
+                    dir_id,
+                    &payload.rel_path,
+                    &payload.rel_key,
+                    &payload.subdir,
+                    &payload.file_name,
+                    &payload.file_stem,
+                    payload.file_size,
+                    payload.mtime_ms,
+                    &payload.reason_code,
+                )
+            })?;
+            Ok((SingleFileOutcome::Failed, Some(payload.reason_code)))
+        }
+        PreparedFileWork::Err(err) => Err(err),
     }
-
-    let limits = ParserLimits::default();
-    let parser = XmindParser::with_limits(limits);
-    let parsed = match parser.parse_bytes(&bytes) {
-        Ok(p) => p,
-        Err(err) => {
-            record_file_failure(
-                storage,
-                existing.as_ref(),
-                dir_id,
-                &rel_path,
-                &rel_key,
-                &subdir,
-                &file_name,
-                &file_stem,
-                file_size,
-                mtime_ms,
-                err.code.as_str(),
-            )?;
-            return Ok((
-                SingleFileOutcome::Failed,
-                Some(err.code.as_str().to_string()),
-            ));
-        }
-    };
-
-    let flattened = match flatten_parsed_file(&file_stem, &parsed, &limits) {
-        Ok(f) => f,
-        Err(err) => {
-            record_file_failure(
-                storage,
-                existing.as_ref(),
-                dir_id,
-                &rel_path,
-                &rel_key,
-                &subdir,
-                &file_name,
-                &file_stem,
-                file_size,
-                mtime_ms,
-                err.code.as_str(),
-            )?;
-            return Ok((
-                SingleFileOutcome::Failed,
-                Some(err.code.as_str().to_string()),
-            ));
-        }
-    };
-
-    let meta_input = FileMetaInput {
-        dir_id,
-        rel_path,
-        rel_key,
-        subdir,
-        file_name,
-        file_stem,
-        file_size,
-        mtime_ms,
-        file_hash: Some(file_hash),
-        format: format_to_str(parsed.format).to_string(),
-        parser_version: CURRENT_PARSER_VERSION,
-        sheet_count: parsed.sheets.len() as i64,
-    };
-
-    let outcome = apply_file_diff(storage, &meta_input, &flattened)?;
-    Ok((
-        if outcome.is_new_file {
-            SingleFileOutcome::Added
-        } else {
-            SingleFileOutcome::Modified
-        },
-        None,
-    ))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn record_file_failure(
-    storage: &Storage,
-    existing: Option<&crate::storage::files::FileRecord>,
+fn record_file_failure_in_tx(
+    conn: &rusqlite::Connection,
+    existing: Option<&FileRecord>,
     dir_id: Id,
     rel_path: &str,
     rel_key: &str,
@@ -641,38 +877,33 @@ fn record_file_failure(
 ) -> Result<(), AppError> {
     if let Some(rec) = existing {
         if rec.rev > 0 && rec.topic_count > 0 {
-            storage.write(|conn| {
-                mark_file_status(conn, rec.id, "stale", Some(reason_code))?;
-                Ok(())
-            })?;
+            mark_file_status(conn, rec.id, "stale", Some(reason_code))?;
             return Ok(());
         }
     }
 
-    storage.write(|conn| {
-        upsert_file(
-            conn,
-            &UpsertFileInput {
-                dir_id,
-                rel_path: rel_path.to_string(),
-                rel_key: rel_key.to_string(),
-                subdir: subdir.to_string(),
-                file_name: file_name.to_string(),
-                file_stem: file_stem.to_string(),
-                file_size,
-                mtime_ms,
-                file_hash: existing.and_then(|r| r.file_hash.clone()),
-                format: existing
-                    .map(|r| r.format.clone())
-                    .unwrap_or_else(|| "json".to_string()),
-                parser_version: CURRENT_PARSER_VERSION,
-                sheet_count: 0,
-                topic_count: 0,
-                status: "failed".to_string(),
-                last_error: Some(reason_code.to_string()),
-                excluded: existing.is_some_and(|r| r.excluded),
-            },
-        )?;
-        Ok(())
-    })
+    upsert_file(
+        conn,
+        &UpsertFileInput {
+            dir_id,
+            rel_path: rel_path.to_string(),
+            rel_key: rel_key.to_string(),
+            subdir: subdir.to_string(),
+            file_name: file_name.to_string(),
+            file_stem: file_stem.to_string(),
+            file_size,
+            mtime_ms,
+            file_hash: existing.and_then(|r| r.file_hash.clone()),
+            format: existing
+                .map(|r| r.format.clone())
+                .unwrap_or_else(|| "json".to_string()),
+            parser_version: CURRENT_PARSER_VERSION,
+            sheet_count: 0,
+            topic_count: 0,
+            status: "failed".to_string(),
+            last_error: Some(reason_code.to_string()),
+            excluded: existing.is_some_and(|r| r.excluded),
+        },
+    )?;
+    Ok(())
 }

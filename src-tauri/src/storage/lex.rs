@@ -14,7 +14,7 @@ pub struct TopicLexRecord {
 }
 
 pub fn upsert_topic_lex(conn: &Connection, record: &TopicLexRecord) -> Result<(), AppError> {
-    conn.execute(
+    let mut stmt = conn.prepare_cached(
         "INSERT INTO topic_lex(
             topic_pk, title_fold, notes_fold, labels_fold, pinyin_full, pinyin_init, lex_version
          ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -25,16 +25,16 @@ pub fn upsert_topic_lex(conn: &Connection, record: &TopicLexRecord) -> Result<()
             pinyin_full = excluded.pinyin_full,
             pinyin_init = excluded.pinyin_init,
             lex_version = excluded.lex_version",
-        params![
-            record.topic_pk,
-            record.title_fold,
-            record.notes_fold,
-            record.labels_fold,
-            record.pinyin_full,
-            record.pinyin_init,
-            record.lex_version,
-        ],
     )?;
+    stmt.execute(params![
+        record.topic_pk,
+        record.title_fold,
+        record.notes_fold,
+        record.labels_fold,
+        record.pinyin_full,
+        record.pinyin_init,
+        record.lex_version,
+    ])?;
     Ok(())
 }
 

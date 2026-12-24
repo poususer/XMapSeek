@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
 use pinyin::ToPinyin;
 use unicode_normalization::UnicodeNormalization;
 
@@ -141,21 +144,47 @@ const PHRASE_OVERRIDES: &[(&str, &[&str])] = &[
     ("解释", &["jie", "shi"]),
 ];
 
-fn match_phrase_override(chars: &[char], idx: usize) -> Option<(usize, &'static [&'static str])> {
-    for len in [4usize, 3, 2] {
-        if idx + len <= chars.len() {
-            let slice: String = chars[idx..idx + len].iter().collect();
-            for &(phrase, syllables) in PHRASE_OVERRIDES {
-                if phrase == slice {
-                    return Some((len, syllables));
-                }
+struct OverrideEntry {
+    tail: Vec<char>,
+    syllables: &'static [&'static str],
+}
+
+fn override_index() -> &'static HashMap<char, Vec<OverrideEntry>> {
+    static INDEX: OnceLock<HashMap<char, Vec<OverrideEntry>>> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut map: HashMap<char, Vec<OverrideEntry>> = HashMap::new();
+        for &(phrase, syllables) in PHRASE_OVERRIDES {
+            let mut chars = phrase.chars();
+            if let Some(first) = chars.next() {
+                map.entry(first).or_default().push(OverrideEntry {
+                    tail: chars.collect(),
+                    syllables,
+                });
             }
+        }
+        // Longest phrase first within each first-char bucket.
+        for entries in map.values_mut() {
+            entries.sort_by_key(|a| std::cmp::Reverse(a.tail.len()));
+        }
+        map
+    })
+}
+
+#[inline]
+fn match_phrase_override(chars: &[char], idx: usize) -> Option<(usize, &'static [&'static str])> {
+    let entries = override_index().get(&chars[idx])?;
+    let rem = &chars[idx + 1..];
+    for entry in entries {
+        let tail_len = entry.tail.len();
+        if rem.len() >= tail_len && rem[..tail_len] == entry.tail[..] {
+            return Some((tail_len + 1, entry.syllables));
         }
     }
     None
 }
 
-fn push_syllable(syl: &str, span: (u32, u32), out: &mut PinyinTitle) {
+#[inline]
+fn push_syllable(syl: &str, span: (u32, u32), record_spans: bool, out: &mut PinyinTitle) {
     let mut first_char = None;
     for ch in syl.chars() {
         let norm = match ch {
@@ -167,34 +196,89 @@ fn push_syllable(syl: &str, span: (u32, u32), out: &mut PinyinTitle) {
                 first_char = Some(norm);
             }
             out.full.push(norm);
-            out.full_char_utf16_spans.push(span);
+            if record_spans {
+                out.full_char_utf16_spans.push(span);
+            }
         }
     }
     if let Some(first) = first_char {
         out.initials.push(first);
-        out.init_char_utf16_spans.push(span);
+        if record_spans {
+            out.init_char_utf16_spans.push(span);
+        }
     }
 }
 
-/// Converts a topic title into toneless concatenated full pinyin and initials (`ü -> v`).
-pub fn title_to_pinyin(raw_title: &str) -> PinyinTitle {
+fn title_to_pinyin_inner(raw_title: &str, record_spans: bool) -> PinyinTitle {
     let mut out = PinyinTitle::default();
     if raw_title.is_empty() {
         return out;
     }
 
+    // Fast path for pure ASCII titles (zero NFKC, zero pinyin table lookup).
+    if raw_title.is_ascii() {
+        out.full.reserve(raw_title.len());
+        out.initials.reserve(raw_title.len() / 2 + 1);
+        if record_spans {
+            out.full_char_utf16_spans.reserve(raw_title.len());
+            out.init_char_utf16_spans.reserve(raw_title.len() / 2 + 1);
+        }
+        let mut in_ascii_word = false;
+        for (idx, b) in raw_title.bytes().enumerate() {
+            if b.is_ascii_alphanumeric() {
+                let lower = b.to_ascii_lowercase() as char;
+                let span = (idx as u32, (idx + 1) as u32);
+                out.full.push(lower);
+                if record_spans {
+                    out.full_char_utf16_spans.push(span);
+                }
+                if !in_ascii_word {
+                    out.initials.push(lower);
+                    if record_spans {
+                        out.init_char_utf16_spans.push(span);
+                    }
+                    in_ascii_word = true;
+                }
+            } else {
+                in_ascii_word = false;
+            }
+        }
+        return out;
+    }
+
+    let char_est = raw_title.len();
+    out.full.reserve(char_est);
+    out.initials.reserve(char_est / 2 + 1);
+    if record_spans {
+        out.full_char_utf16_spans.reserve(char_est);
+        out.init_char_utf16_spans.reserve(char_est / 2 + 1);
+    }
+
     // NFKC-normalize each source char while preserving its UTF-16 span in `raw_title`.
-    let mut norm_chars: Vec<char> = Vec::new();
-    let mut norm_spans: Vec<(u32, u32)> = Vec::new();
+    let mut norm_chars: Vec<char> = Vec::with_capacity(char_est);
+    let mut norm_spans: Vec<(u32, u32)> = if record_spans {
+        Vec::with_capacity(char_est)
+    } else {
+        Vec::new()
+    };
     let mut utf16_pos = 0u32;
     let mut buf = [0u8; 4];
 
     for ch in raw_title.chars() {
         let next_utf16 = utf16_pos + ch.len_utf16() as u32;
-        let single = ch.encode_utf8(&mut buf);
-        for nc in single.nfkc() {
-            norm_chars.push(nc);
-            norm_spans.push((utf16_pos, next_utf16));
+        if ch.is_ascii() {
+            norm_chars.push(ch);
+            if record_spans {
+                norm_spans.push((utf16_pos, next_utf16));
+            }
+        } else {
+            let single = ch.encode_utf8(&mut buf);
+            for nc in single.nfkc() {
+                norm_chars.push(nc);
+                if record_spans {
+                    norm_spans.push((utf16_pos, next_utf16));
+                }
+            }
         }
         utf16_pos = next_utf16;
     }
@@ -203,29 +287,42 @@ pub fn title_to_pinyin(raw_title: &str) -> PinyinTitle {
     let mut in_ascii_word = false;
 
     while i < norm_chars.len() {
-        if let Some((phrase_len, syllables)) = match_phrase_override(&norm_chars, i) {
-            in_ascii_word = false;
-            for (offset, syl) in syllables.iter().enumerate() {
-                let span = norm_spans[i + offset];
-                push_syllable(syl, span, &mut out);
+        let ch = norm_chars[i];
+        if !ch.is_ascii() {
+            if let Some((phrase_len, syllables)) = match_phrase_override(&norm_chars, i) {
+                in_ascii_word = false;
+                for (offset, syl) in syllables.iter().enumerate() {
+                    let span = if record_spans {
+                        norm_spans[i + offset]
+                    } else {
+                        (0, 0)
+                    };
+                    push_syllable(syl, span, record_spans, &mut out);
+                }
+                i += phrase_len;
+                continue;
             }
-            i += phrase_len;
-            continue;
+            if let Some(py) = ch.to_pinyin() {
+                in_ascii_word = false;
+                let span = if record_spans { norm_spans[i] } else { (0, 0) };
+                push_syllable(py.plain(), span, record_spans, &mut out);
+                i += 1;
+                continue;
+            }
         }
 
-        let ch = norm_chars[i];
-        let span = norm_spans[i];
-
-        if let Some(py) = ch.to_pinyin() {
-            in_ascii_word = false;
-            push_syllable(py.plain(), span, &mut out);
-        } else if ch.is_ascii_alphanumeric() {
+        if ch.is_ascii_alphanumeric() {
             let lower = ch.to_ascii_lowercase();
+            let span = if record_spans { norm_spans[i] } else { (0, 0) };
             out.full.push(lower);
-            out.full_char_utf16_spans.push(span);
+            if record_spans {
+                out.full_char_utf16_spans.push(span);
+            }
             if !in_ascii_word {
                 out.initials.push(lower);
-                out.init_char_utf16_spans.push(span);
+                if record_spans {
+                    out.init_char_utf16_spans.push(span);
+                }
                 in_ascii_word = true;
             }
         } else {
@@ -236,6 +333,17 @@ pub fn title_to_pinyin(raw_title: &str) -> PinyinTitle {
     }
 
     out
+}
+
+/// Converts a topic title into toneless concatenated full pinyin and initials (`ü -> v`).
+pub fn title_to_pinyin(raw_title: &str) -> PinyinTitle {
+    title_to_pinyin_inner(raw_title, true)
+}
+
+/// Faster variant for indexing when UTF-16 highlight spans are not needed.
+pub fn title_to_pinyin_strings(raw_title: &str) -> (String, String) {
+    let py = title_to_pinyin_inner(raw_title, false);
+    (py.full, py.initials)
 }
 
 /// Maps a pinyin match (either on `full` or `initials`) back to original title UTF-16 intervals.
