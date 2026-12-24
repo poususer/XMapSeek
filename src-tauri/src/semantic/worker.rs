@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -12,7 +12,7 @@ use crate::semantic::vector::{
     fetch_pending_embed_topics, write_embeddings_batch_if_fresh, VectorWriteItem,
     PRECISE_ADVISORY_MAX_TOPICS,
 };
-use crate::semantic::{Embedder, Purpose};
+use crate::semantic::{provider_str, tier_str, Embedder, Purpose};
 use crate::storage::embeddings::{count_vector_coverage, delete_inactive_model_embeddings};
 use crate::storage::model_registry::{upsert_model, UpsertModelInput};
 use crate::storage::Storage;
@@ -145,6 +145,7 @@ pub struct SemanticWorker {
     wake: Arc<(Mutex<u64>, Condvar)>,
     snapshot: Arc<Mutex<WorkerSnapshot>>,
     stop_flag: Arc<AtomicBool>,
+    worker_wakeups: Arc<AtomicU64>,
     handle: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -163,6 +164,7 @@ impl SemanticWorker {
         let wake = Arc::new((Mutex::new(0u64), Condvar::new()));
         let snapshot = Arc::new(Mutex::new(WorkerSnapshot::default()));
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let worker_wakeups = Arc::new(AtomicU64::new(0));
 
         let handle = Self::spawn_loop(
             storage.clone(),
@@ -173,6 +175,7 @@ impl SemanticWorker {
             Arc::clone(&wake),
             Arc::clone(&snapshot),
             Arc::clone(&stop_flag),
+            Arc::clone(&worker_wakeups),
         );
 
         Self {
@@ -184,8 +187,13 @@ impl SemanticWorker {
             wake,
             snapshot,
             stop_flag,
+            worker_wakeups,
             handle: Mutex::new(Some(handle)),
         }
+    }
+
+    pub fn worker_wakeups_for_test(&self) -> u64 {
+        self.worker_wakeups.load(Ordering::Relaxed)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -198,12 +206,14 @@ impl SemanticWorker {
         wake: Arc<(Mutex<u64>, Condvar)>,
         snapshot: Arc<Mutex<WorkerSnapshot>>,
         stop_flag: Arc<AtomicBool>,
+        worker_wakeups: Arc<AtomicU64>,
     ) -> JoinHandle<()> {
         thread::spawn(move || {
             let mut last_seen_wake = 0u64;
             let mut last_generation = 0u64;
 
             while !stop_flag.load(Ordering::SeqCst) {
+                worker_wakeups.fetch_add(1, Ordering::Relaxed);
                 let (maybe_embedder, current_gen, advised_precise) = match slot.lock() {
                     Ok(g) => (g.embedder.clone(), g.generation, g.advised_precise_limit),
                     Err(_) => break,
@@ -220,34 +230,46 @@ impl SemanticWorker {
                 }
 
                 let Some(embedder) = maybe_embedder else {
-                    last_seen_wake =
-                        wait_for_wake(&wake, last_seen_wake, config.idle_poll_interval);
+                    // Semantic is Off: park indefinitely with zero idle CPU wakeups until notified.
+                    last_seen_wake = wait_for_wake_indefinite(&wake, last_seen_wake);
                     continue;
                 };
 
-                let is_paused_or_open = match snapshot.lock() {
+                enum PauseWait {
+                    Ready,
+                    Fatal,
+                    Cooldown(Duration),
+                }
+
+                let pause_wait = match snapshot.lock() {
                     Ok(mut snap) => {
                         if snap.paused_fatal {
-                            true
+                            PauseWait::Fatal
                         } else if let Some(until) = snap.circuit_open_until {
-                            if Instant::now() < until {
-                                true
+                            let rem = until.saturating_duration_since(Instant::now());
+                            if !rem.is_zero() {
+                                PauseWait::Cooldown(rem)
                             } else {
-                                // Cooldown elapsed: allow one probe batch.
                                 snap.circuit_open_until = None;
-                                false
+                                PauseWait::Ready
                             }
                         } else {
-                            false
+                            PauseWait::Ready
                         }
                     }
                     Err(_) => break,
                 };
 
-                if is_paused_or_open {
-                    last_seen_wake =
-                        wait_for_wake(&wake, last_seen_wake, config.idle_poll_interval);
-                    continue;
+                match pause_wait {
+                    PauseWait::Fatal => {
+                        last_seen_wake = wait_for_wake_indefinite(&wake, last_seen_wake);
+                        continue;
+                    }
+                    PauseWait::Cooldown(rem) => {
+                        last_seen_wake = wait_for_wake(&wake, last_seen_wake, rem);
+                        continue;
+                    }
+                    PauseWait::Ready => {}
                 }
 
                 // Yield to any active interactive search query.
@@ -558,6 +580,20 @@ enum BatchStepResult {
     Paused,
 }
 
+fn wait_for_wake_indefinite(wake: &(Mutex<u64>, Condvar), last_seen: u64) -> u64 {
+    let (lock, cvar) = wake;
+    let Ok(mut guard) = lock.lock() else {
+        return last_seen;
+    };
+    while *guard == last_seen {
+        guard = match cvar.wait(guard) {
+            Ok(g) => g,
+            Err(_) => return last_seen,
+        };
+    }
+    *guard
+}
+
 fn wait_for_wake(wake: &(Mutex<u64>, Condvar), last_seen: u64, timeout: Duration) -> u64 {
     let (lock, cvar) = wake;
     let Ok(guard) = lock.lock() else {
@@ -595,20 +631,4 @@ pub fn is_fatal_non_retryable_error(err: &AppError) -> bool {
 
 pub fn active_semantic_config_to_provider_str(cfg: &SemanticConfig) -> &'static str {
     provider_str(cfg.provider)
-}
-
-fn provider_str(provider: SemanticProvider) -> &'static str {
-    match provider {
-        SemanticProvider::Off => "off",
-        SemanticProvider::Onnx => "onnx",
-        SemanticProvider::Ollama => "ollama",
-        SemanticProvider::Openai => "openai",
-    }
-}
-
-fn tier_str(tier: ModelTier) -> &'static str {
-    match tier {
-        ModelTier::Fast => "fast",
-        ModelTier::Precise => "precise",
-    }
 }

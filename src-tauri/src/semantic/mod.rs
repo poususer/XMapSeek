@@ -59,18 +59,29 @@ pub trait Embedder: Send + Sync {
 /// Computes deterministic model identity (`design.md §2.2 & §5.3`).
 /// Any change to provider, model name, revision/manifest digest, or schema version
 /// yields a distinct `model_id`, preventing stale vector reuse.
+pub fn provider_str(provider: SemanticProvider) -> &'static str {
+    match provider {
+        SemanticProvider::Off => "off",
+        SemanticProvider::Onnx => "onnx",
+        SemanticProvider::Ollama => "ollama",
+        SemanticProvider::Openai => "openai",
+    }
+}
+
+pub fn tier_str(tier: ModelTier) -> &'static str {
+    match tier {
+        ModelTier::Fast => "fast",
+        ModelTier::Precise => "precise",
+    }
+}
+
 pub fn compute_model_id(
     provider: SemanticProvider,
     model_name: &str,
     revision_or_digest: &str,
     schema_version: u32,
 ) -> String {
-    let provider_tag = match provider {
-        SemanticProvider::Off => "off",
-        SemanticProvider::Onnx => "onnx",
-        SemanticProvider::Ollama => "ollama",
-        SemanticProvider::Openai => "openai",
-    };
+    let provider_tag = provider_str(provider);
     let clean_name = model_name.trim();
     let rev = revision_or_digest.trim();
     if rev.is_empty() {

@@ -234,18 +234,14 @@ pub fn add_directory(
     alias: Option<String>,
 ) -> Result<Directory, AppError> {
     let dir = add_directory_impl(&state.storage, Some(&state.watcher), path, alias)?;
-    if state.storage.backup_path().is_none() {
-        state.refresh_config_backup()?;
-    }
+    state.ensure_backup_synced()?;
     Ok(dir)
 }
 
 #[tauri::command]
 pub fn remove_directory(state: State<'_, AppState>, dir_id: Id) -> Result<(), AppError> {
     remove_directory_impl(&state.storage, Some(&state.watcher), dir_id)?;
-    if state.storage.backup_path().is_none() {
-        state.refresh_config_backup()?;
-    }
+    state.ensure_backup_synced()?;
     Ok(())
 }
 
@@ -256,17 +252,15 @@ pub fn toggle_directory(
     enabled: bool,
 ) -> Result<(), AppError> {
     toggle_directory_impl(&state.storage, Some(&state.watcher), dir_id, enabled)?;
-    if state.storage.backup_path().is_none() {
-        state.refresh_config_backup()?;
-    }
+    state.ensure_backup_synced()?;
     Ok(())
 }
 
 #[tauri::command]
 pub fn rescan_directory(state: State<'_, AppState>, dir_id: Id) -> Result<(), AppError> {
     rescan_directory_impl(&state.storage, Some(&state.watcher), dir_id)?;
-    if dir_id == 0 && state.storage.backup_path().is_none() {
-        state.refresh_config_backup()?;
+    if dir_id == 0 {
+        state.ensure_backup_synced()?;
     }
     Ok(())
 }
@@ -301,9 +295,7 @@ pub fn add_exclusion(
         kind,
         rel_path,
     )?;
-    if state.storage.backup_path().is_none() {
-        state.refresh_config_backup()?;
-    }
+    state.ensure_backup_synced()?;
     Ok(ex)
 }
 
@@ -314,9 +306,7 @@ pub fn remove_exclusion(state: State<'_, AppState>, exclusion_id: Id) -> Result<
         Some(state.event_sink.as_ref()),
         exclusion_id,
     )?;
-    if state.storage.backup_path().is_none() {
-        state.refresh_config_backup()?;
-    }
+    state.ensure_backup_synced()?;
     Ok(())
 }
 

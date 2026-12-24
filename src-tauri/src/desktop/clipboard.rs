@@ -2,10 +2,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::Connection;
 
 use crate::dto::{CopyBranchResult, Id};
 use crate::error::{AppError, ErrorCode};
+use crate::storage::files::require_visible_online_file;
 use crate::storage::topics::{list_topics_by_file, TopicRecord};
 
 /// Maximum allowed Markdown payload size for `copy_branch_markdown` (`design.md §3.3`).
@@ -107,40 +108,13 @@ pub fn escape_markdown_inline(raw: &str) -> String {
     escape_markdown_line(&normalized)
 }
 
-fn ensure_visible_online_file(conn: &Connection, file_id: Id) -> Result<(), AppError> {
-    let row = conn
-        .query_row(
-            "SELECT f.excluded, d.enabled, d.state
-             FROM files f
-             JOIN directories d ON d.id = f.dir_id
-             WHERE f.id = ?1",
-            params![file_id],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            },
-        )
-        .optional()?;
-
-    let Some((excluded, enabled, dir_state)) = row else {
-        return Err(AppError::not_found("File not found"));
-    };
-    if excluded != 0 || enabled == 0 || dir_state == "offline" {
-        return Err(AppError::not_found("File is excluded or offline"));
-    }
-    Ok(())
-}
-
 /// Renders the branch rooted at `(file_id, topic_id)` as two-space indented Markdown.
 pub fn render_branch_markdown(
     conn: &Connection,
     file_id: Id,
     topic_id: &str,
 ) -> Result<(String, u64), AppError> {
-    ensure_visible_online_file(conn, file_id)?;
+    require_visible_online_file(conn, file_id)?;
     let topics = list_topics_by_file(conn, file_id)?;
 
     let by_id: HashMap<&str, &TopicRecord> =

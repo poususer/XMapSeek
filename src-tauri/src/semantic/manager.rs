@@ -11,7 +11,6 @@ use crate::dto::{
     SemanticProvider, SemanticStatus,
 };
 use crate::error::{AppError, ErrorCode};
-use crate::library::watcher::EventSink;
 use crate::semantic::download::{
     download_and_install_model_with_notify, DownloadConfig, DownloadOutcome, DownloadProgressSink,
 };
@@ -21,7 +20,8 @@ use crate::semantic::onnx::OnnxEmbedder;
 use crate::semantic::openai::{OpenAiCancelSignal, OpenAiConfig, OpenAiEmbedder};
 use crate::semantic::worker::{QueryActivityGate, SemanticEventSink, SemanticWorker, WorkerConfig};
 use crate::semantic::{
-    compute_model_id, short_config_digest, Embedder, DEFAULT_EMBED_SCHEMA_VERSION,
+    compute_model_id, provider_str, short_config_digest, tier_str, Embedder,
+    DEFAULT_EMBED_SCHEMA_VERSION,
 };
 use crate::storage::embeddings::count_vector_coverage;
 use crate::storage::model_registry::{
@@ -45,59 +45,6 @@ impl SemanticEventSink for NoopManagerSink {
 }
 
 impl DownloadProgressSink for NoopManagerSink {
-    fn on_progress(&self, _event: ModelDownloadProgressEvent) {}
-}
-
-/// Bridges `library::watcher::EventSink` plus semantic-specific events when running under Tauri.
-pub struct CompositeEventSink<F1, F2, F3>
-where
-    F1: Fn(SemanticProgressEvent) + Send + Sync + 'static,
-    F2: Fn(ModelDownloadProgressEvent) + Send + Sync + 'static,
-    F3: Fn(AppNotificationEvent) + Send + Sync + 'static,
-{
-    pub on_semantic_progress: F1,
-    pub on_model_download: F2,
-    pub on_notification: F3,
-}
-
-impl<F1, F2, F3> SemanticEventSink for CompositeEventSink<F1, F2, F3>
-where
-    F1: Fn(SemanticProgressEvent) + Send + Sync + 'static,
-    F2: Fn(ModelDownloadProgressEvent) + Send + Sync + 'static,
-    F3: Fn(AppNotificationEvent) + Send + Sync + 'static,
-{
-    fn emit_semantic_progress(&self, event: SemanticProgressEvent) {
-        (self.on_semantic_progress)(event);
-    }
-
-    fn emit_app_notification(&self, event: AppNotificationEvent) {
-        (self.on_notification)(event);
-    }
-}
-
-impl<F1, F2, F3> DownloadProgressSink for CompositeEventSink<F1, F2, F3>
-where
-    F1: Fn(SemanticProgressEvent) + Send + Sync + 'static,
-    F2: Fn(ModelDownloadProgressEvent) + Send + Sync + 'static,
-    F3: Fn(AppNotificationEvent) + Send + Sync + 'static,
-{
-    fn on_progress(&self, event: ModelDownloadProgressEvent) {
-        (self.on_model_download)(event);
-    }
-}
-
-pub struct WatcherEventForwarder {
-    pub watcher_sink: Arc<dyn EventSink>,
-}
-
-impl SemanticEventSink for WatcherEventForwarder {
-    fn emit_semantic_progress(&self, _event: SemanticProgressEvent) {}
-    fn emit_app_notification(&self, event: AppNotificationEvent) {
-        self.watcher_sink.emit_app_notification(event);
-    }
-}
-
-impl DownloadProgressSink for WatcherEventForwarder {
     fn on_progress(&self, _event: ModelDownloadProgressEvent) {}
 }
 
@@ -430,14 +377,7 @@ impl SemanticManager {
                         let dir = installed_model_dir(&self.models_root, tier);
                         match OnnxEmbedder::load_from_dir(&dir, model_spec.to_onnx_config()) {
                             Ok(emb) => (Some(Arc::new(emb)), None),
-                            Err(err) => {
-                                if strict {
-                                    // Still persist only if valid; invalid package fails loudly.
-                                    (None, Some(err.message))
-                                } else {
-                                    (None, Some(err.message))
-                                }
-                            }
+                            Err(err) => (None, Some(err.message)),
                         }
                     } else {
                         (None, None)
@@ -869,20 +809,4 @@ fn persist_config_tx(conn: &rusqlite::Connection, config: &SemanticConfig) -> Re
 fn fs_ensure_dir(dir: &Path) -> Result<(), AppError> {
     std::fs::create_dir_all(dir)?;
     Ok(())
-}
-
-fn provider_str(provider: SemanticProvider) -> &'static str {
-    match provider {
-        SemanticProvider::Off => "off",
-        SemanticProvider::Onnx => "onnx",
-        SemanticProvider::Ollama => "ollama",
-        SemanticProvider::Openai => "openai",
-    }
-}
-
-fn tier_str(tier: ModelTier) -> &'static str {
-    match tier {
-        ModelTier::Fast => "fast",
-        ModelTier::Precise => "precise",
-    }
 }

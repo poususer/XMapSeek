@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -137,6 +137,7 @@ impl ErrorTracker {
 enum WorkerCommand {
     NotifyEvent(notify::Result<Event>),
     ForceRescan(Id),
+    Wake,
     Shutdown,
 }
 
@@ -144,10 +145,32 @@ type ReadyFilesBatch = Vec<(Id, PathBuf, Vec<PathBuf>)>;
 
 #[derive(Default)]
 struct DebounceState {
-    watched_roots: HashMap<Id, PathBuf>,
+    /// `(raw_root, pre_normalized_lowercase_root_without_trailing_slash)`
+    watched_roots: HashMap<Id, (PathBuf, String)>,
     dirty_paths: HashMap<Id, HashMap<PathBuf, Instant>>,
     rescan_dirs: HashMap<Id, Instant>,
     rescan_count: u64,
+}
+
+impl DebounceState {
+    fn next_deadline(&self, debounce: Duration) -> Option<Instant> {
+        let mut earliest: Option<Instant> = None;
+        for &ts in self.rescan_dirs.values() {
+            let d = ts + debounce;
+            if earliest.is_none_or(|e| d < e) {
+                earliest = Some(d);
+            }
+        }
+        for map in self.dirty_paths.values() {
+            for &ts in map.values() {
+                let d = ts + debounce;
+                if earliest.is_none_or(|e| d < e) {
+                    earliest = Some(d);
+                }
+            }
+        }
+        earliest
+    }
 }
 
 pub trait DirWatcherBackend: Send {
@@ -176,6 +199,7 @@ pub struct LibraryWatcher {
     watch_errors: Arc<Mutex<HashMap<Id, String>>>,
     tx: Sender<WorkerCommand>,
     stop_flag: Arc<AtomicBool>,
+    worker_wakeups: Arc<AtomicU64>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -222,6 +246,7 @@ impl LibraryWatcher {
         let last_error = ErrorTracker::default();
         let watch_errors = Arc::new(Mutex::new(HashMap::new()));
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let worker_wakeups = Arc::new(AtomicU64::new(0));
 
         let handle = Self::spawn_worker(
             storage.clone(),
@@ -232,6 +257,7 @@ impl LibraryWatcher {
             last_error.clone(),
             Arc::clone(&watch_errors),
             Arc::clone(&stop_flag),
+            Arc::clone(&worker_wakeups),
             rx,
         );
 
@@ -246,8 +272,13 @@ impl LibraryWatcher {
             watch_errors,
             tx,
             stop_flag,
+            worker_wakeups,
             worker: Mutex::new(Some(handle)),
         })
+    }
+
+    pub fn worker_wakeups_for_test(&self) -> u64 {
+        self.worker_wakeups.load(Ordering::Relaxed)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -260,14 +291,32 @@ impl LibraryWatcher {
         last_error: ErrorTracker,
         watch_errors: Arc<Mutex<HashMap<Id, String>>>,
         stop_flag: Arc<AtomicBool>,
+        worker_wakeups: Arc<AtomicU64>,
         rx: Receiver<WorkerCommand>,
     ) -> JoinHandle<()> {
         thread::spawn(move || {
             let debounce = Duration::from_millis(config.debounce_ms);
 
             while !stop_flag.load(Ordering::SeqCst) {
-                match rx.recv_timeout(Duration::from_millis(50)) {
+                // Zero-wakeup idle wait: block indefinitely on `rx.recv()` when nothing is pending;
+                // otherwise sleep precisely until the earliest debounce deadline.
+                let next_deadline = state.lock().ok().and_then(|g| g.next_deadline(debounce));
+                let recv_res = match next_deadline {
+                    None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                    Some(deadline) => {
+                        let wait = deadline.saturating_duration_since(Instant::now());
+                        if wait.is_zero() {
+                            Err(RecvTimeoutError::Timeout)
+                        } else {
+                            rx.recv_timeout(wait)
+                        }
+                    }
+                };
+                worker_wakeups.fetch_add(1, Ordering::Relaxed);
+
+                match recv_res {
                     Ok(WorkerCommand::Shutdown) => break,
+                    Ok(WorkerCommand::Wake) => {}
                     Ok(WorkerCommand::ForceRescan(dir_id)) => {
                         let _ = Self::run_rescan(
                             &storage,
@@ -293,6 +342,7 @@ impl LibraryWatcher {
                             stop_flag.store(true, Ordering::SeqCst);
                             break;
                         }
+                        WorkerCommand::Wake => {}
                         WorkerCommand::ForceRescan(dir_id) => {
                             let _ = Self::run_rescan(
                                 &storage,
@@ -450,7 +500,7 @@ impl LibraryWatcher {
             if guard.rescan_dirs.contains_key(&dir_id) {
                 continue;
             }
-            let Some(root) = guard.watched_roots.get(&dir_id).cloned() else {
+            let Some((root, _)) = guard.watched_roots.get(&dir_id).cloned() else {
                 guard.dirty_paths.remove(&dir_id);
                 continue;
             };
@@ -694,16 +744,16 @@ impl LibraryWatcher {
         }
     }
 
-    fn find_dir_for_path(watched_roots: &HashMap<Id, PathBuf>, path: &Path) -> Option<Id> {
+    fn find_dir_for_path(
+        watched_roots: &HashMap<Id, (PathBuf, String)>,
+        path: &Path,
+    ) -> Option<Id> {
         let norm_path = normalize_canonical_path(path).to_lowercase();
         let mut best: Option<(usize, Id)> = None;
-        for (&dir_id, root) in watched_roots {
-            let root_norm = normalize_canonical_path(root)
-                .trim_end_matches('/')
-                .to_lowercase();
-            let matches = norm_path == root_norm
+        for (&dir_id, (_, root_norm)) in watched_roots {
+            let matches = norm_path == *root_norm
                 || norm_path
-                    .strip_prefix(&root_norm)
+                    .strip_prefix(root_norm.as_str())
                     .is_some_and(|rest| rest.starts_with('/'));
             if matches {
                 let len = root_norm.len();
@@ -715,7 +765,10 @@ impl LibraryWatcher {
         best.map(|(_, id)| id)
     }
 
-    fn match_dirs_for_paths(watched_roots: &HashMap<Id, PathBuf>, paths: &[PathBuf]) -> Vec<Id> {
+    fn match_dirs_for_paths(
+        watched_roots: &HashMap<Id, (PathBuf, String)>,
+        paths: &[PathBuf],
+    ) -> Vec<Id> {
         let mut ids = Vec::new();
         for p in paths {
             if let Some(id) = Self::find_dir_for_path(watched_roots, p) {
@@ -754,8 +807,11 @@ impl LibraryWatcher {
             };
             match watch_res {
                 Ok(()) => {
+                    let root_norm = normalize_canonical_path(&root)
+                        .trim_end_matches('/')
+                        .to_lowercase();
                     if let Ok(mut guard) = self.state.lock() {
-                        guard.watched_roots.insert(dir_id, root);
+                        guard.watched_roots.insert(dir_id, (root, root_norm));
                     }
                     if let Ok(mut we) = self.watch_errors.lock() {
                         we.remove(&dir_id);
@@ -875,7 +931,7 @@ impl LibraryWatcher {
         let removed_root = if let Ok(mut guard) = self.state.lock() {
             guard.dirty_paths.remove(&dir_id);
             guard.rescan_dirs.remove(&dir_id);
-            guard.watched_roots.remove(&dir_id)
+            guard.watched_roots.remove(&dir_id).map(|(p, _)| p)
         } else {
             None
         };
@@ -923,6 +979,7 @@ impl LibraryWatcher {
     /// Feeds synthetic events directly into the debounce pipeline (used by deterministic tests).
     pub fn inject_event_for_test(&self, res: notify::Result<Event>) {
         Self::ingest_notify_event(&self.state, self.config.max_dirty_paths, res);
+        let _ = self.tx.send(WorkerCommand::Wake);
     }
 
     pub fn rescan_count(&self) -> u64 {
