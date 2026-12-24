@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ipc } from '../lib/ipc';
 import type { Hit, LocalTree } from '../lib/types';
 import { errorText } from '../utils/labels';
+import { LruCache } from '../utils/lru';
 
 export interface TreeState {
   tree: LocalTree | null;
@@ -9,9 +10,12 @@ export interface TreeState {
   error: string | null;
 }
 
-/** 选中命中项后加载其局部枝杈；带缓存，上下切换时秒出 */
+const BRANCH_CACHE_MAX = 64;
+const COALESCE_MS = 16;
+
+/** 选中命中项后加载其局部枝杈；定容 LRU 缓存，上下切换秒出且长跑零泄漏 */
 export function useBranchTree(hit: Hit | null, revision: number): TreeState {
-  const cache = useRef(new Map<string, LocalTree>());
+  const cache = useRef(new LruCache<string, LocalTree>(BRANCH_CACHE_MAX));
   const epochRef = useRef(0);
   const [state, setState] = useState<TreeState>({ tree: null, loading: false, error: null });
 
@@ -50,7 +54,7 @@ export function useBranchTree(hit: Hit | null, revision: number): TreeState {
             setState({ tree: null, loading: false, error: errorText(err) });
           }
         });
-    }, 60);
+    }, COALESCE_MS);
     return () => {
       alive = false;
       window.clearTimeout(timer);

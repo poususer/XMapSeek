@@ -1,4 +1,12 @@
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+} from 'react';
 import type { Capsule, Directory, Hit, Id } from '../lib/types';
 import { formatBreadcrumbPath, joinLocalPath } from '../utils/clipboard';
 import { registerCaptureEscape } from '../utils/escape';
@@ -119,6 +127,21 @@ export function ResultList({
     }
   }, [currentKey, hits]);
 
+  const registerRow = useCallback((key: string, el: HTMLLIElement | null) => {
+    if (el) rows.current.set(key, el);
+    else rows.current.delete(key);
+  }, []);
+
+  const handleRowContextMenu = useCallback(
+    (e: React.MouseEvent<HTMLLIElement>, index: number, target: Hit) => {
+      e.preventDefault();
+      if (isBusy) return;
+      onSelect(index);
+      setMenu({ x: e.clientX, y: e.clientY, hit: target });
+    },
+    [isBusy, onSelect],
+  );
+
   const topSubdir = menu ? (menu.hit.relPath.split('/')[0] ?? '') : '';
   const hasSubdir = Boolean(menu && menu.hit.relPath.includes('/') && topSubdir);
   const menuHitSubdir = menu ? (menu.hit.relPath.includes('/') ? topSubdir : '') : '';
@@ -165,26 +188,18 @@ export function ResultList({
         {hits.map((hit, i) => (
           <ResultRow
             key={hitKey(hit)}
+            rowKey={hitKey(hit)}
             hit={hit}
             index={i}
             query={query}
             selected={i === selected}
             locateOn={locateOn}
             busy={isBusy}
-            refCb={(el) => {
-              const k = hitKey(hit);
-              if (el) rows.current.set(k, el);
-              else rows.current.delete(k);
-            }}
-            onSelect={() => onSelect(i)}
-            onOpen={() => onOpen(hit)}
-            onCopyBranch={() => onCopyBranch(hit)}
-            onContextMenu={(e) => {
-              e.preventDefault();
-              if (isBusy) return;
-              onSelect(i);
-              setMenu({ x: e.clientX, y: e.clientY, hit });
-            }}
+            registerRow={registerRow}
+            onSelect={onSelect}
+            onOpen={onOpen}
+            onCopyBranch={onCopyBranch}
+            onContextMenu={handleRowContextMenu}
           />
         ))}
       </ul>
@@ -333,32 +348,35 @@ export function ResultList({
 }
 
 interface RowProps {
+  rowKey: string;
   hit: Hit;
   index: number;
   query: string;
   selected: boolean;
   locateOn: boolean;
   busy: boolean;
-  refCb: (el: HTMLLIElement | null) => void;
-  onSelect: () => void;
-  onOpen: () => void;
-  onCopyBranch: () => void;
-  onContextMenu: (e: React.MouseEvent<HTMLLIElement>) => void;
+  registerRow: (key: string, el: HTMLLIElement | null) => void;
+  onSelect: (index: number) => void;
+  onOpen: (hit: Hit) => void;
+  onCopyBranch: (hit: Hit) => void;
+  onContextMenu: (e: React.MouseEvent<HTMLLIElement>, index: number, hit: Hit) => void;
 }
 
-function ResultRow({
+const ResultRow = memo(function ResultRow({
+  rowKey,
   hit,
   index,
   query,
   selected,
   locateOn,
   busy,
-  refCb,
+  registerRow,
   onSelect,
   onOpen,
   onCopyBranch,
   onContextMenu,
 }: RowProps) {
+  const refCb = useCallback((el: HTMLLIElement | null) => registerRow(rowKey, el), [registerRow, rowKey]);
   const trail = hit.breadcrumb.slice(1, -1);
   const shownTrail = trail.length > 3 ? ['…', ...trail.slice(-2)] : trail;
   const tags = matchTags(hit.matchedBy);
@@ -372,9 +390,9 @@ function ResultRow({
       aria-selected={selected}
       className={`row${selected ? ' is-selected' : ''}`}
       style={{ '--i': Math.min(index, 8) } as CSSProperties}
-      onClick={onSelect}
-      onDoubleClick={onOpen}
-      onContextMenu={onContextMenu}
+      onClick={() => onSelect(index)}
+      onDoubleClick={() => onOpen(hit)}
+      onContextMenu={(e) => onContextMenu(e, index, hit)}
     >
       <div className="row__main">
         <div className="row__title">
@@ -414,7 +432,7 @@ function ResultRow({
           onClick={(e) => {
             e.stopPropagation();
             if (busy) return;
-            onCopyBranch();
+            onCopyBranch(hit);
           }}
           onDoubleClick={(e) => e.stopPropagation()}
         >
@@ -428,7 +446,7 @@ function ResultRow({
           onClick={(e) => {
             e.stopPropagation();
             if (busy) return;
-            onOpen();
+            onOpen(hit);
           }}
           onDoubleClick={(e) => e.stopPropagation()}
         >
@@ -437,4 +455,4 @@ function ResultRow({
       </div>
     </li>
   );
-}
+});

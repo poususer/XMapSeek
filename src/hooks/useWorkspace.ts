@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   subscribeIpcEvent,
   type ModelDownloadProgressEvent,
@@ -122,6 +122,32 @@ export function useWorkspace(notify: (tone: ToastTone, text: string) => void) {
     let alive = true;
     const offs: UnlistenFn[] = [];
     const pendingBinds: Promise<void>[] = [];
+    let refreshTimer: number | null = null;
+    let needDirs = false;
+    let needStatus = false;
+    let lastSemStatusSync = 0;
+
+    const flushRefresh = () => {
+      refreshTimer = null;
+      if (!alive) return;
+      if (needDirs) {
+        needDirs = false;
+        void refreshDirs().catch(() => undefined);
+      }
+      if (needStatus) {
+        needStatus = false;
+        void refreshStatus().catch(() => undefined);
+      }
+    };
+
+    const scheduleRefresh = (dirs: boolean, status: boolean) => {
+      if (dirs) needDirs = true;
+      if (status) needStatus = true;
+      if (refreshTimer === null) {
+        refreshTimer = window.setTimeout(flushRefresh, 50);
+      }
+    };
+
     const bind = (p: Promise<UnlistenFn>) => {
       const done = p
         .then((off) => {
@@ -135,8 +161,7 @@ export function useWorkspace(notify: (tone: ToastTone, text: string) => void) {
     bind(
       subscribeIpcEvent('files-changed', () => {
         setRevision((r) => r + 1);
-        void refreshDirs().catch(() => undefined);
-        void refreshStatus().catch(() => undefined);
+        scheduleRefresh(true, true);
       }),
     );
 
@@ -149,8 +174,7 @@ export function useWorkspace(notify: (tone: ToastTone, text: string) => void) {
         );
         if (e.state === 'idle') {
           setRevision((r) => r + 1);
-          void refreshStatus().catch(() => undefined);
-          void refreshDirs().catch(() => undefined);
+          scheduleRefresh(true, true);
         }
       }),
     );
@@ -160,12 +184,17 @@ export function useWorkspace(notify: (tone: ToastTone, text: string) => void) {
         setSemantic((prev) =>
           prev ? { ...prev, vectorReady: e.vectorReady, eligible: e.eligible } : prev,
         );
-        void ipc
-          .getSemanticStatus()
-          .then((sem) => {
-            if (alive) setSemantic(sem);
-          })
-          .catch(() => undefined);
+        const now = Date.now();
+        const finished = e.eligible > 0 && e.vectorReady >= e.eligible;
+        if (finished || now - lastSemStatusSync >= 1500) {
+          lastSemStatusSync = now;
+          void ipc
+            .getSemanticStatus()
+            .then((sem) => {
+              if (alive) setSemantic(sem);
+            })
+            .catch(() => undefined);
+        }
       }),
     );
 
@@ -206,8 +235,7 @@ export function useWorkspace(notify: (tone: ToastTone, text: string) => void) {
           e.code === 'ARCHIVE_LIMIT' ||
           e.code === 'FILE_IN_USE'
         ) {
-          void refreshDirs().catch(() => undefined);
-          void refreshStatus().catch(() => undefined);
+          scheduleRefresh(true, true);
         }
       }),
     );
@@ -221,6 +249,7 @@ export function useWorkspace(notify: (tone: ToastTone, text: string) => void) {
 
     return () => {
       alive = false;
+      if (refreshTimer !== null) window.clearTimeout(refreshTimer);
       offs.forEach((off) => off());
     };
   }, [refreshDirs, refreshStatus]);
@@ -448,40 +477,76 @@ export function useWorkspace(notify: (tone: ToastTone, text: string) => void) {
     }
   }, [refreshStatus]);
 
-  return {
-    loaded,
-    initError,
-    retryInit,
-    appInfo,
-    versionError,
-    settings,
-    directories,
-    capsules,
-    exclusions,
-    indexing,
-    semantic,
-    downloadProgress,
-    downloadingTier,
-    revision,
-    updateSettings,
-    setLocateEnabled,
-    toggleDirectory,
-    rescanDirectory,
-    retryScan,
-    confirmResumeScanning,
-    removeDirectory,
-    addDirectory,
-    pickAndAddDirectory,
-    addExclusion,
-    removeExclusion,
-    configureSemantic,
-    notifyWarn,
-    setApiKey,
-    clearApiKey,
-    downloadModel,
-    cancelModelDownload,
-    testSemanticConnection,
-  };
+  return useMemo(
+    () => ({
+      loaded,
+      initError,
+      retryInit,
+      appInfo,
+      versionError,
+      settings,
+      directories,
+      capsules,
+      exclusions,
+      indexing,
+      semantic,
+      downloadProgress,
+      downloadingTier,
+      revision,
+      updateSettings,
+      setLocateEnabled,
+      toggleDirectory,
+      rescanDirectory,
+      retryScan,
+      confirmResumeScanning,
+      removeDirectory,
+      addDirectory,
+      pickAndAddDirectory,
+      addExclusion,
+      removeExclusion,
+      configureSemantic,
+      notifyWarn,
+      setApiKey,
+      clearApiKey,
+      downloadModel,
+      cancelModelDownload,
+      testSemanticConnection,
+    }),
+    [
+      loaded,
+      initError,
+      retryInit,
+      appInfo,
+      versionError,
+      settings,
+      directories,
+      capsules,
+      exclusions,
+      indexing,
+      semantic,
+      downloadProgress,
+      downloadingTier,
+      revision,
+      updateSettings,
+      setLocateEnabled,
+      toggleDirectory,
+      rescanDirectory,
+      retryScan,
+      confirmResumeScanning,
+      removeDirectory,
+      addDirectory,
+      pickAndAddDirectory,
+      addExclusion,
+      removeExclusion,
+      configureSemantic,
+      notifyWarn,
+      setApiKey,
+      clearApiKey,
+      downloadModel,
+      cancelModelDownload,
+      testSemanticConnection,
+    ],
+  );
 }
 
 export type Workspace = ReturnType<typeof useWorkspace>;
