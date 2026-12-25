@@ -3,6 +3,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use rusqlite::params;
+
 use crate::dto::{
     AppNotificationEvent, ModelTier, NotificationLevel, SemanticConfig, SemanticProgressEvent,
     SemanticProvider,
@@ -12,9 +14,8 @@ use crate::semantic::vector::{
     fetch_pending_embed_topics, write_embeddings_batch_if_fresh, VectorWriteItem,
     PRECISE_ADVISORY_MAX_TOPICS,
 };
-use crate::semantic::{provider_str, tier_str, Embedder, Purpose};
+use crate::semantic::{provider_str, Embedder, Purpose};
 use crate::storage::embeddings::{count_vector_coverage, delete_inactive_model_embeddings};
-use crate::storage::model_registry::{upsert_model, UpsertModelInput};
 use crate::storage::Storage;
 
 pub const WORKER_BATCH_SIZE: usize = 16;
@@ -410,20 +411,14 @@ impl SemanticWorker {
                 return BatchStepResult::Paused;
             }
             if spec.dim == 0 && actual_dim > 0 {
+                // Only backfill discovered dim while this model is still active so a racing
+                // revocation or provider switch can never be undone (nor config_json clobbered).
                 let _ = storage.write(|conn| {
-                    upsert_model(
-                        conn,
-                        &UpsertModelInput {
-                            model_id: spec.model_id.clone(),
-                            kind: provider_str(spec.provider).to_string(),
-                            tier: spec.tier.map(tier_str).map(str::to_string),
-                            display_name: spec.display_name.clone(),
-                            dim: actual_dim as i32,
-                            schema_version: spec.schema_version as i32,
-                            config_json: "{}".to_string(),
-                            is_active: true,
-                        },
-                    )
+                    conn.execute(
+                        "UPDATE model_registry SET dim = ?2 WHERE model_id = ?1 AND is_active = 1",
+                        params![spec.model_id, actual_dim as i32],
+                    )?;
+                    Ok(())
                 });
             }
         }
