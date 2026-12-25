@@ -6,13 +6,14 @@ pub mod fts;
 pub mod lex;
 pub mod model_registry;
 pub mod queries;
+pub mod recovery;
 pub mod schema;
 pub mod settings;
 pub mod topics;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::thread;
 use std::time::Duration;
 
@@ -20,10 +21,39 @@ use rusqlite::{Connection, OpenFlags};
 
 use crate::dto::Settings;
 use crate::error::{AppError, ErrorCode};
+use crate::search::lexical::index::LexicalIndex;
+
+const READER_POOL_MAX: usize = 4;
+
+struct PooledReader<'a> {
+    pool: &'a Mutex<Vec<Connection>>,
+    conn: Option<Connection>,
+}
+
+impl<'a> PooledReader<'a> {
+    fn conn(&self) -> &Connection {
+        self.conn.as_ref().expect("reader connection present")
+    }
+}
+
+impl Drop for PooledReader<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            if let Ok(mut guard) = self.pool.lock() {
+                if guard.len() < READER_POOL_MAX {
+                    guard.push(conn);
+                }
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct Storage {
     writer: Arc<Mutex<Connection>>,
+    readers: Arc<Mutex<Vec<Connection>>>,
+    write_gen: Arc<AtomicU64>,
+    lexical_cache: Arc<RwLock<Option<Arc<LexicalIndex>>>>,
     db_path: Option<PathBuf>,
     backup_path: Option<PathBuf>,
     backup_lock: Arc<Mutex<()>>,
@@ -44,6 +74,9 @@ impl Storage {
 
         Ok(Self {
             writer: Arc::new(Mutex::new(conn)),
+            readers: Arc::new(Mutex::new(Vec::with_capacity(READER_POOL_MAX))),
+            write_gen: Arc::new(AtomicU64::new(1)),
+            lexical_cache: Arc::new(RwLock::new(None)),
             db_path: Some(path.to_path_buf()),
             backup_path: None,
             backup_lock: Arc::new(Mutex::new(())),
@@ -59,6 +92,9 @@ impl Storage {
 
         Ok(Self {
             writer: Arc::new(Mutex::new(conn)),
+            readers: Arc::new(Mutex::new(Vec::new())),
+            write_gen: Arc::new(AtomicU64::new(1)),
+            lexical_cache: Arc::new(RwLock::new(None)),
             db_path: None,
             backup_path: None,
             backup_lock: Arc::new(Mutex::new(())),
@@ -141,6 +177,13 @@ impl Storage {
         Ok(())
     }
 
+    /// Drops all idle pooled reader connections (e.g. before WAL TRUNCATE checkpoint on shutdown).
+    pub fn clear_reader_pool(&self) {
+        if let Ok(mut guard) = self.readers.lock() {
+            guard.clear();
+        }
+    }
+
     /// Opens an independent read-only connection for concurrent WAL reads.
     pub fn open_reader(&self) -> Result<Connection, AppError> {
         let Some(ref path) = self.db_path else {
@@ -157,6 +200,8 @@ impl Storage {
     }
 
     pub fn lock_writer(&self) -> Result<MutexGuard<'_, Connection>, AppError> {
+        // Any direct writer checkout may mutate DB state; bump generation to prevent stale cache reads.
+        self.write_gen.fetch_add(1, Ordering::AcqRel);
         self.writer
             .lock()
             .map_err(|_| AppError::internal("Storage writer mutex poisoned"))
@@ -168,17 +213,33 @@ impl Storage {
         F: FnMut(&mut Connection) -> Result<T, AppError>,
     {
         const BACKOFF_MS: [u64; 3] = [25, 75, 200];
-        let mut guard = self.lock_writer()?;
+        let mut guard = self
+            .writer
+            .lock()
+            .map_err(|_| AppError::internal("Storage writer mutex poisoned"))?;
+        let mut out = None;
         for (attempt, delay) in BACKOFF_MS.iter().enumerate() {
             match f(&mut guard) {
-                Ok(val) => return Ok(val),
+                Ok(val) => {
+                    out = Some(Ok(val));
+                    break;
+                }
                 Err(err) if err.code == ErrorCode::Busy && attempt < BACKOFF_MS.len() => {
                     thread::sleep(Duration::from_millis(*delay));
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    out = Some(Err(err));
+                    break;
+                }
             }
         }
-        f(&mut guard)
+        let res = match out {
+            Some(r) => r,
+            None => f(&mut guard),
+        };
+        // Always bump write generation after a writer closure (even partial/retried) so caches stay exact.
+        self.write_gen.fetch_add(1, Ordering::AcqRel);
+        res
     }
 
     pub fn read<F, T>(&self, f: F) -> Result<T, AppError>
@@ -186,12 +247,53 @@ impl Storage {
         F: FnOnce(&Connection) -> Result<T, AppError>,
     {
         if self.db_path.is_some() {
-            let conn = self.open_reader()?;
-            f(&conn)
+            let conn = {
+                let mut pool = self
+                    .readers
+                    .lock()
+                    .map_err(|_| AppError::internal("Storage reader pool mutex poisoned"))?;
+                pool.pop()
+            };
+            let conn = match conn {
+                Some(c) => c,
+                None => self.open_reader()?,
+            };
+            let guard = PooledReader {
+                pool: &self.readers,
+                conn: Some(conn),
+            };
+            f(guard.conn())
         } else {
-            let guard = self.lock_writer()?;
+            let guard = self
+                .writer
+                .lock()
+                .map_err(|_| AppError::internal("Storage writer mutex poisoned"))?;
             f(&guard)
         }
+    }
+
+    /// Returns a fresh, snapshot-consistent in-memory `LexicalIndex` synchronized with both
+    /// `Storage::write_gen` and SQLite `PRAGMA data_version`.
+    pub fn lexical_index(&self, conn: &Connection) -> Result<Option<Arc<LexicalIndex>>, AppError> {
+        let gen = self.write_gen.load(Ordering::Acquire);
+        let data_ver: i64 = conn.query_row("PRAGMA data_version;", [], |r| r.get(0))?;
+
+        if let Ok(guard) = self.lexical_cache.read() {
+            if let Some(ref idx) = *guard {
+                if idx.write_gen == gen && idx.data_version == data_ver {
+                    return Ok(Some(Arc::clone(idx)));
+                }
+            }
+        }
+
+        let built = LexicalIndex::build(conn, gen, data_ver)?.map(Arc::new);
+        if let Ok(mut guard) = self.lexical_cache.write() {
+            // Only store if no newer write raced ahead while building.
+            if self.write_gen.load(Ordering::Acquire) == gen {
+                *guard = built.clone();
+            }
+        }
+        Ok(built)
     }
 
     pub fn get_settings(&self) -> Result<Settings, AppError> {

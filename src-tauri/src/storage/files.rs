@@ -46,8 +46,46 @@ pub struct UpsertFileInput {
     pub excluded: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VisibleFileMeta {
+    pub id: Id,
+    pub rev: i64,
+}
+
+/// Verifies `file_id` exists, is not excluded, and belongs to an enabled, online directory.
+pub fn require_visible_online_file(
+    conn: &Connection,
+    file_id: Id,
+) -> Result<VisibleFileMeta, AppError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT f.id, f.rev, f.excluded, d.enabled, d.state
+         FROM files f
+         JOIN directories d ON d.id = f.dir_id
+         WHERE f.id = ?1",
+    )?;
+    let row = stmt
+        .query_row(params![file_id], |r| {
+            Ok((
+                r.get::<_, Id>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })
+        .optional()?;
+
+    let Some((id, rev, excluded, enabled, dir_state)) = row else {
+        return Err(AppError::not_found("File not found"));
+    };
+    if excluded != 0 || enabled == 0 || dir_state == "offline" {
+        return Err(AppError::not_found("File is excluded or offline"));
+    }
+    Ok(VisibleFileMeta { id, rev })
+}
+
 pub fn upsert_file(conn: &Connection, input: &UpsertFileInput) -> Result<FileRecord, AppError> {
-    conn.execute(
+    let mut stmt = conn.prepare_cached(
         "INSERT INTO files(
             dir_id, rel_path, rel_key, subdir, file_name, file_stem,
             file_size, mtime_ms, file_hash, format, parser_version,
@@ -76,25 +114,25 @@ pub fn upsert_file(conn: &Connection, input: &UpsertFileInput) -> Result<FileRec
             excluded = excluded.excluded,
             rev = files.rev + 1,
             last_indexed_at = datetime('now')",
-        params![
-            input.dir_id,
-            input.rel_path,
-            input.rel_key,
-            input.subdir,
-            input.file_name,
-            input.file_stem,
-            input.file_size,
-            input.mtime_ms,
-            input.file_hash,
-            input.format,
-            input.parser_version,
-            input.sheet_count,
-            input.topic_count,
-            input.status,
-            input.last_error,
-            if input.excluded { 1 } else { 0 },
-        ],
     )?;
+    stmt.execute(params![
+        input.dir_id,
+        input.rel_path,
+        input.rel_key,
+        input.subdir,
+        input.file_name,
+        input.file_stem,
+        input.file_size,
+        input.mtime_ms,
+        input.file_hash,
+        input.format,
+        input.parser_version,
+        input.sheet_count,
+        input.topic_count,
+        input.status,
+        input.last_error,
+        if input.excluded { 1 } else { 0 },
+    ])?;
 
     get_file_by_key(conn, input.dir_id, &input.rel_key)?
         .ok_or_else(|| AppError::internal("Upserted file missing"))
@@ -118,16 +156,15 @@ pub fn get_file_by_key(
     dir_id: Id,
     rel_key: &str,
 ) -> Result<Option<FileRecord>, AppError> {
-    conn.query_row(
+    let mut stmt = conn.prepare_cached(
         "SELECT id, dir_id, rel_path, rel_key, subdir, file_name, file_stem,
                 file_size, mtime_ms, file_hash, format, parser_version,
                 sheet_count, topic_count, status, last_error, excluded, rev, last_indexed_at
          FROM files WHERE dir_id = ?1 AND rel_key = ?2",
-        params![dir_id, rel_key],
-        map_file_row,
-    )
-    .optional()
-    .map_err(AppError::from)
+    )?;
+    stmt.query_row(params![dir_id, rel_key], map_file_row)
+        .optional()
+        .map_err(AppError::from)
 }
 
 pub fn list_files_by_dir(conn: &Connection, dir_id: Id) -> Result<Vec<FileRecord>, AppError> {

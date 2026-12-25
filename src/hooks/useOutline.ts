@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ipc } from '../lib/ipc';
 import type { Id, Outline } from '../lib/types';
 import { errorText } from '../utils/labels';
+import { LruCache } from '../utils/lru';
 
 export interface OutlineState {
   outline: Outline | null;
@@ -9,9 +10,11 @@ export interface OutlineState {
   error: string | null;
 }
 
-/** 按需加载整图只读大纲（仅在用户切换至整图大纲视图时触发），带文件维度缓存 */
+const OUTLINE_CACHE_MAX = 16;
+
+/** 按需加载整图只读大纲（仅在用户切换至整图大纲视图时触发），定容 LRU 缓存 */
 export function useOutline(fileId: Id | null, enabled: boolean, revision: number): OutlineState {
-  const cache = useRef(new Map<Id, Outline>());
+  const cache = useRef(new LruCache<Id, Outline>(OUTLINE_CACHE_MAX));
   const epochRef = useRef(0);
   const [state, setState] = useState<OutlineState>({ outline: null, loading: false, error: null });
 

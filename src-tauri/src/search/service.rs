@@ -130,45 +130,39 @@ pub fn search_with_options(
         .map(QueryActivityGate::enter);
 
     if req.mode == SearchMode::Lexical {
-        return storage.read(|conn| {
-            run_lexical_only(
-                conn,
-                req,
-                cancel.clone(),
-                force_sequential_fallback,
-                None,
-                started,
-            )
-        });
+        return run_lexical_only_storage(
+            storage,
+            req,
+            cancel,
+            force_sequential_fallback,
+            None,
+            started,
+        );
     }
 
     let Some(sem_ctx) = semantic else {
-        return storage.read(|conn| {
-            run_lexical_only(
-                conn,
-                req,
-                cancel.clone(),
-                force_sequential_fallback,
-                Some(DegradedReason::SemanticOff),
-                started,
-            )
-        });
+        return run_lexical_only_storage(
+            storage,
+            req,
+            cancel,
+            force_sequential_fallback,
+            Some(DegradedReason::SemanticOff),
+            started,
+        );
     };
 
     let Some(embedder) = sem_ctx.embedder.clone() else {
         let reason = sem_ctx
             .unavailable_reason
             .unwrap_or(DegradedReason::SemanticOff);
-        return storage.read(|conn| {
-            run_lexical_only(
-                conn,
-                req,
-                cancel.clone(),
-                force_sequential_fallback,
-                Some(reason),
-                started,
-            )
-        });
+        return run_lexical_only_storage(
+            storage,
+            req,
+            cancel,
+            force_sequential_fallback,
+            Some(reason),
+            started,
+        );
     };
 
     let model_id = embedder.model().model_id.clone();
@@ -215,7 +209,7 @@ pub fn search_with_options(
     });
 
     // Run lexical retrieval on the caller thread in parallel with query embedding + vector scan.
-    let lexical_output = storage.read(|conn| {
+    let (lex_nodes, lex_degraded_fallback) = storage.read(|conn| {
         let scoped = ScopedQuery {
             query: req.query.trim(),
             path_filters: req.path_filters.as_deref(),
@@ -223,7 +217,14 @@ pub fn search_with_options(
             cancel: cancel.clone(),
             force_sequential_fallback,
         };
-        LexicalRetriever::new(conn).retrieve_detailed(&scoped)
+        if !force_sequential_fallback {
+            if let Some(idx) = storage.lexical_index(conn)? {
+                let out = idx.search(conn, &scoped, MAX_CANDIDATES, 0, MAX_CANDIDATES)?;
+                return Ok((out.nodes, out.degraded_fallback));
+            }
+        }
+        let out = LexicalRetriever::new(conn).retrieve_detailed(&scoped)?;
+        Ok((out.nodes, out.degraded_fallback))
     })?;
 
     if cancel.is_cancelled() {
@@ -276,16 +277,15 @@ pub fn search_with_options(
     let (combined_nodes, coverage_mode, final_degraded) = match sem_nodes_opt {
         Some(sem_nodes) => {
             let nodes = match req.mode {
-                SearchMode::Hybrid => fuse_rrf(lexical_output.nodes, sem_nodes, RRF_CHANNEL_TOP_N),
+                SearchMode::Hybrid => fuse_rrf(lex_nodes, sem_nodes, RRF_CHANNEL_TOP_N),
                 SearchMode::Semantic => {
                     if sem_nodes.is_empty() && vector_ready == 0 {
-                        // Vectors still building: degrade gracefully to lexical hits.
-                        lexical_output.nodes
+                        lex_nodes
                     } else {
                         sem_nodes
                     }
                 }
-                SearchMode::Lexical => lexical_output.nodes,
+                SearchMode::Lexical => lex_nodes,
             };
 
             let degraded = if eligible > 0 && vector_ready == 0 {
@@ -296,7 +296,7 @@ pub fn search_with_options(
                 Some(SearchDegraded {
                     reason: DegradedReason::PartialCoverage,
                 })
-            } else if lexical_output.degraded_fallback {
+            } else if lex_degraded_fallback {
                 Some(SearchDegraded {
                     reason: DegradedReason::Building,
                 })
@@ -309,7 +309,7 @@ pub fn search_with_options(
         None => {
             let reason = sem_degraded_reason.unwrap_or(DegradedReason::ProviderError);
             (
-                lexical_output.nodes,
+                lex_nodes,
                 CoverageMode::Lexical,
                 Some(SearchDegraded { reason }),
             )
@@ -328,6 +328,66 @@ pub fn search_with_options(
         final_degraded,
         started,
     ))
+}
+
+fn run_lexical_only_storage(
+    storage: &Storage,
+    req: &SearchRequest,
+    cancel: CancelToken,
+    force_sequential_fallback: bool,
+    override_degraded: Option<DegradedReason>,
+    started: Instant,
+) -> Result<SearchResponse, AppError> {
+    let limit = req.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT) as usize;
+    let offset = req.offset.unwrap_or(0) as usize;
+
+    storage.read(|conn| {
+        if !force_sequential_fallback {
+            if let Some(idx) = storage.lexical_index(conn)? {
+                let scoped = ScopedQuery {
+                    query: req.query.trim(),
+                    path_filters: req.path_filters.as_deref(),
+                    file_id: req.file_id,
+                    cancel,
+                    force_sequential_fallback: false,
+                };
+                let out = idx.search(conn, &scoped, MAX_CANDIDATES, offset, limit)?;
+                let degraded = if out.degraded_fallback {
+                    Some(SearchDegraded {
+                        reason: DegradedReason::Building,
+                    })
+                } else {
+                    override_degraded.map(|reason| SearchDegraded { reason })
+                };
+                let truncated = out.total_untruncated > MAX_CANDIDATES;
+                let capped_total = out.total_untruncated.min(MAX_CANDIDATES);
+                let paged_hits: Vec<Hit> = out.nodes.into_iter().map(node_to_hit).collect();
+                let groups = group_hits_by_file(&paged_hits);
+
+                return Ok(SearchResponse {
+                    total: capped_total as u64,
+                    truncated,
+                    hits: paged_hits,
+                    groups,
+                    coverage: SearchCoverage {
+                        mode: CoverageMode::Lexical,
+                        vector_ready: 0,
+                        eligible: out.eligible,
+                    },
+                    degraded,
+                    took_ms: started.elapsed().as_millis() as u64,
+                });
+            }
+        }
+        run_lexical_only(
+            conn,
+            req,
+            cancel,
+            force_sequential_fallback,
+            override_degraded,
+            started,
+        )
+    })
 }
 
 fn embedder_model_id(ctx: &SemanticSearchContext) -> String {

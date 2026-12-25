@@ -1,11 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ActionBar, type BusyAction } from './components/ActionBar';
 import { BranchPreview, type PreviewMode } from './components/BranchPreview';
 import { Home, NoResult } from './components/Home';
 import { ResultList } from './components/ResultList';
 import { capsuleKey, ScopeChips } from './components/ScopeChips';
 import { SearchBar } from './components/SearchBar';
-import { SettingsPopover } from './components/SettingsPopover';
 import { Toast } from './components/Toast';
 import { Icon } from './components/ui/Icon';
 import { useBranchTree } from './hooks/useBranchTree';
@@ -21,6 +20,10 @@ import { resolveEscapeLayer } from './utils/escape';
 import { describeLocate, errorText } from './utils/labels';
 import { hideWindow, inTauri, onWindowShown } from './utils/tauriWindow';
 import { displayFileName } from './utils/text';
+
+const SettingsPopover = lazy(() =>
+  import('./components/SettingsPopover').then((m) => ({ default: m.SettingsPopover })),
+);
 
 export async function runExclusiveAction(
   lock: { current: boolean },
@@ -271,26 +274,38 @@ export function App() {
     inputRef.current?.focus();
   }, []);
 
+  const handleOpenHit = useCallback((target: Hit) => void openHit(target), [openHit]);
+  const handleCopyHit = useCallback((target: Hit) => void copyHit(target), [copyHit]);
+  const handleRevealHit = useCallback((target: Hit) => void revealHit(target), [revealHit]);
+  const handleCopyText = useCallback(
+    (text: string, label: string) => void copyPlainHitText(text, label),
+    [copyPlainHitText],
+  );
+  const handleRestoreExclusion = useCallback(
+    (id: Id) => void ws.removeExclusion(id),
+    [ws.removeExclusion],
+  );
+
   const excludeCapsule = useCallback(
     (c: Capsule) => {
       if (!c.subdir) return;
       void ws.addExclusion(c.dirId, 'dir', c.subdir, c.displayName);
     },
-    [ws],
+    [ws.addExclusion],
   );
 
   const excludeFile = useCallback(
     (h: Hit) => {
       void ws.addExclusion(h.dirId, 'file', h.relPath, h.fileName.replace(/\.xmind$/i, ''));
     },
-    [ws],
+    [ws.addExclusion],
   );
 
   const excludeSubdir = useCallback(
     (dirId: Id, subdir: string) => {
       void ws.addExclusion(dirId, 'dir', subdir, subdir);
     },
-    [ws],
+    [ws.addExclusion],
   );
 
   if (ws.versionError) {
@@ -333,7 +348,7 @@ export function App() {
         onToggle={toggleScope}
         onClear={clearScope}
         onExcludeCapsule={excludeCapsule}
-        onRestoreExclusion={(id) => void ws.removeExclusion(id)}
+        onRestoreExclusion={handleRestoreExclusion}
       />
 
       <div className="body">
@@ -349,10 +364,10 @@ export function App() {
               directories={ws.directories}
               capsules={ws.capsules}
               onSelect={setSelected}
-              onOpen={(target) => void openHit(target)}
-              onCopyBranch={(target) => void copyHit(target)}
-              onRevealFile={(target) => void revealHit(target)}
-              onCopyText={(text, label) => void copyPlainHitText(text, label)}
+              onOpen={handleOpenHit}
+              onCopyBranch={handleCopyHit}
+              onRevealFile={handleRevealHit}
+              onCopyText={handleCopyText}
               onFilterCapsule={filterByCapsule}
               onExcludeFile={excludeFile}
               onExcludeSubdir={excludeSubdir}
@@ -403,12 +418,14 @@ export function App() {
       />
 
       {settingsOpen && (
-        <SettingsPopover
-          ws={ws}
-          autoHide={prefs.autoHide}
-          onAutoHide={setAutoHide}
-          onClose={closeSettings}
-        />
+        <Suspense fallback={null}>
+          <SettingsPopover
+            ws={ws}
+            autoHide={prefs.autoHide}
+            onAutoHide={setAutoHide}
+            onClose={closeSettings}
+          />
+        </Suspense>
       )}
       <Toast toast={toast} />
     </main>

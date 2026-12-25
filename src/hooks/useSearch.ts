@@ -26,9 +26,9 @@ const EMPTY: SearchState = {
   error: null,
 };
 
-const DEBOUNCE_MS = 80;
+const DEBOUNCE_MS = 40;
 
-/** 边敲边搜：防抖 + 单调 requestId 丢弃/取消过期响应，旧结果在新结果到达前保留 */
+/** 边敲边搜：防抖 + 单调 requestId 丢弃/取消过期响应，仅在请求真正发出时切入 loading，避免连敲抖动 */
 export function useSearch(
   query: string,
   filters: PathFilter[],
@@ -46,8 +46,9 @@ export function useSearch(
       return;
     }
     let alive = true;
-    setState((prev) => ({ ...prev, loading: true, error: null }));
     const timer = window.setTimeout(() => {
+      if (!alive) return;
+      setState((prev) => (prev.loading && prev.error === null ? prev : { ...prev, loading: true, error: null }));
       const requestId = `q-${++reqSeqRef.current}`;
       ipc
         .search({
@@ -83,7 +84,6 @@ export function useSearch(
       alive = false;
       window.clearTimeout(timer);
     };
-    // filters 通过序列化后的 filterKey 参与依赖
   }, [query, mode, filterKey, revision]);
 
   return state;

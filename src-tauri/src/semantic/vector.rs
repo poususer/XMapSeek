@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
@@ -7,14 +7,14 @@ use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use crate::dto::{Id, MatchBy, PathFilter};
 use crate::error::{AppError, ErrorCode};
 use crate::search::retriever::{CancelToken, RankedNode, ScopedQuery};
+use crate::search::scope::{build_scope_sql, build_snippet, parse_labels_json, split_breadcrumb};
 use crate::semantic::l2_normalize_in_place;
-use crate::storage::embeddings::{decode_f32_le, encode_f32_le};
+use crate::storage::embeddings::encode_f32_le;
 use crate::storage::Storage;
 
 pub const DEFAULT_VECTOR_TOP_K: usize = 200;
 pub const VECTOR_SCAN_CHUNK_SIZE: usize = 1024;
 pub const PRECISE_ADVISORY_MAX_TOPICS: u64 = 30_000;
-const SNIPPET_MAX_CHARS: usize = 160;
 
 #[derive(Debug, Clone)]
 pub struct PendingEmbedTopic {
@@ -53,7 +53,7 @@ pub fn build_embed_text_from_row(
     if !notes_plain.is_empty() {
         sections.push(notes_plain.to_string());
     }
-    let labels: Vec<String> = serde_json::from_str(labels_json).unwrap_or_default();
+    let labels = parse_labels_json(labels_json);
     if !labels.is_empty() {
         sections.push(labels.join(", "));
     }
@@ -66,7 +66,7 @@ pub fn fetch_pending_embed_topics(
     model_id: &str,
     limit: usize,
 ) -> Result<Vec<PendingEmbedTopic>, AppError> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT t.id, t.embed_hash, f.file_stem, t.breadcrumb, t.sheet_title,
                 t.title, t.notes_plain, t.labels_json
          FROM topics t
@@ -81,23 +81,15 @@ pub fn fetch_pending_embed_topics(
          LIMIT ?2",
     )?;
     let rows = stmt.query_map(params![model_id, limit as i64], |r| {
-        let topic_pk: i64 = r.get(0)?;
-        let embed_hash: String = r.get(1)?;
-        let file_stem: String = r.get(2)?;
-        let breadcrumb: String = r.get(3)?;
-        let sheet_title: String = r.get(4)?;
-        let title: String = r.get(5)?;
-        let notes_plain: String = r.get(6)?;
-        let labels_json: String = r.get(7)?;
         Ok((
-            topic_pk,
-            embed_hash,
-            file_stem,
-            breadcrumb,
-            sheet_title,
-            title,
-            notes_plain,
-            labels_json,
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, String>(7)?,
         ))
     })?;
 
@@ -132,7 +124,6 @@ pub fn fetch_pending_embed_topics(
 
 /// Persists a batch of vectors in one transaction, re-verifying inside the transaction
 /// that `topics.embed_hash` still matches and the file is not excluded/disabled.
-/// Returns `(committed_count, rejected_stale_count)`.
 pub fn write_embeddings_batch_if_fresh(
     storage: &Storage,
     model_id: &str,
@@ -203,47 +194,6 @@ pub fn write_embeddings_batch_tx(
     Ok((committed, rejected))
 }
 
-struct ScopeSql {
-    where_clause: String,
-    params: Vec<SqlValue>,
-}
-
-fn build_scope_sql(path_filters: Option<&[PathFilter]>, file_id: Option<Id>) -> ScopeSql {
-    let mut clauses = vec![
-        "d.enabled = 1".to_string(),
-        "f.excluded = 0".to_string(),
-        "f.status != 'failed'".to_string(),
-    ];
-    let mut params: Vec<SqlValue> = Vec::new();
-
-    if let Some(fid) = file_id {
-        clauses.push("f.id = ?".to_string());
-        params.push(SqlValue::Integer(fid));
-    }
-
-    if let Some(filters) = path_filters {
-        if !filters.is_empty() {
-            let mut or_parts = Vec::with_capacity(filters.len());
-            for pf in filters {
-                if let Some(ref subdir) = pf.subdir {
-                    or_parts.push("(f.dir_id = ? AND f.subdir = ?)".to_string());
-                    params.push(SqlValue::Integer(pf.dir_id));
-                    params.push(SqlValue::Text(subdir.to_lowercase()));
-                } else {
-                    or_parts.push("f.dir_id = ?".to_string());
-                    params.push(SqlValue::Integer(pf.dir_id));
-                }
-            }
-            clauses.push(format!("({})", or_parts.join(" OR ")));
-        }
-    }
-
-    ScopeSql {
-        where_clause: clauses.join(" AND "),
-        params,
-    }
-}
-
 /// Counts `(vector_ready, eligible)` within the query's `pathFilters`/`fileId` scope
 /// where `embeddings.embed_hash == topics.embed_hash`.
 pub fn count_scoped_vector_coverage(
@@ -261,10 +211,9 @@ pub fn count_scoped_vector_coverage(
          WHERE {}",
         scope.where_clause
     );
+    let mut elig_stmt = conn.prepare_cached(&eligible_sql)?;
     let eligible: i64 =
-        conn.query_row(&eligible_sql, params_from_iter(scope.params.clone()), |r| {
-            r.get(0)
-        })?;
+        elig_stmt.query_row(params_from_iter(scope.params.clone()), |r| r.get(0))?;
 
     let ready = if let Some(mid) = model_id {
         let ready_sql = format!(
@@ -279,7 +228,8 @@ pub fn count_scoped_vector_coverage(
         let mut bound = Vec::with_capacity(1 + scope.params.len());
         bound.push(SqlValue::Text(mid.to_string()));
         bound.extend(scope.params);
-        conn.query_row(&ready_sql, params_from_iter(bound), |r| r.get::<_, i64>(0))?
+        let mut ready_stmt = conn.prepare_cached(&ready_sql)?;
+        ready_stmt.query_row(params_from_iter(bound), |r| r.get::<_, i64>(0))?
     } else {
         0
     };
@@ -317,14 +267,74 @@ impl PartialOrd for HeapEntry {
 }
 
 pub fn dot_product(a: &[f32], b: &[f32]) -> f64 {
-    a.iter()
-        .zip(b.iter())
-        .map(|(&x, &y)| (x as f64) * (y as f64))
-        .sum()
+    let mut a0 = 0.0f64;
+    let mut a1 = 0.0f64;
+    let mut a2 = 0.0f64;
+    let mut a3 = 0.0f64;
+    let (ac, ar) = a.as_chunks::<4>();
+    let (bc, br) = b.as_chunks::<4>();
+    for (x, y) in ac.iter().zip(bc.iter()) {
+        a0 += (x[0] as f64) * (y[0] as f64);
+        a1 += (x[1] as f64) * (y[1] as f64);
+        a2 += (x[2] as f64) * (y[2] as f64);
+        a3 += (x[3] as f64) * (y[3] as f64);
+    }
+    let mut sum = (a0 + a1) + (a2 + a3);
+    for (&x, &y) in ar.iter().zip(br.iter()) {
+        sum += (x as f64) * (y as f64);
+    }
+    sum
 }
 
-/// Streaming chunked exact inner-product scan over `embeddings` for `model_id`,
-/// keeping only Top-K in memory (never loading the full vector table into RAM).
+/// Zero-copy, 4-way unrolled inner product directly over a raw little-endian f32 SQLite BLOB.
+#[inline]
+fn dot_product_le_bytes(query: &[f32], blob: &[u8]) -> Option<f64> {
+    if blob.len() != query.len().saturating_mul(4) {
+        return None;
+    }
+    let mut a0 = 0.0f64;
+    let mut a1 = 0.0f64;
+    let mut a2 = 0.0f64;
+    let mut a3 = 0.0f64;
+    let (qc, qr) = query.as_chunks::<4>();
+    let (bc, br) = blob.as_chunks::<16>();
+    for (q, b) in qc.iter().zip(bc.iter()) {
+        let v0 = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let v1 = f32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+        let v2 = f32::from_le_bytes([b[8], b[9], b[10], b[11]]);
+        let v3 = f32::from_le_bytes([b[12], b[13], b[14], b[15]]);
+        a0 += (q[0] as f64) * (v0 as f64);
+        a1 += (q[1] as f64) * (v1 as f64);
+        a2 += (q[2] as f64) * (v2 as f64);
+        a3 += (q[3] as f64) * (v3 as f64);
+    }
+    let mut sum = (a0 + a1) + (a2 + a3);
+    let (br4, _) = br.as_chunks::<4>();
+    for (&q, b) in qr.iter().zip(br4.iter()) {
+        let v = f32::from_le_bytes(*b);
+        sum += (q as f64) * (v as f64);
+    }
+    Some(sum)
+}
+
+#[inline]
+fn push_top_k(heap: &mut BinaryHeap<HeapEntry>, top_k: usize, score: f64, topic_pk: i64) {
+    if !score.is_finite() {
+        return;
+    }
+    let entry = HeapEntry { score, topic_pk };
+    if heap.len() < top_k {
+        heap.push(entry);
+    } else if let Some(&worst) = heap.peek() {
+        if entry < worst {
+            heap.pop();
+            heap.push(entry);
+        }
+    }
+}
+
+/// Single-pass zero-copy streaming exact inner-product scan over `embeddings` for `model_id`,
+/// keeping only Top-K in memory with zero temp B-tree sorting and zero per-row heap allocations.
 pub fn search_vectors_top_k(
     conn: &Connection,
     model_id: &str,
@@ -332,16 +342,63 @@ pub fn search_vectors_top_k(
     scoped: &ScopedQuery<'_>,
     top_k: usize,
 ) -> Result<Vec<RankedNode>, AppError> {
-    search_vectors_top_k_chunked(
-        conn,
-        model_id,
-        query_vec,
-        scoped,
-        top_k,
-        VECTOR_SCAN_CHUNK_SIZE,
-    )
+    if top_k == 0 || query_vec.is_empty() {
+        return Ok(Vec::new());
+    }
+    if scoped.is_cancelled() {
+        return Err(AppError::new(
+            ErrorCode::Cancelled,
+            "Search request cancelled",
+        ));
+    }
+
+    let expected_dim = query_vec.len() as i32;
+    let scope = build_scope_sql(scoped.path_filters, scoped.file_id);
+    // Single streaming cursor with NO ORDER BY -> zero SQLite temp B-tree sort!
+    let sql = format!(
+        "SELECT e.topic_pk, e.dim, e.vec
+         FROM embeddings e
+         JOIN topics t ON t.id = e.topic_pk
+         JOIN files f ON f.id = t.file_id
+         JOIN directories d ON d.id = f.dir_id
+         WHERE e.model_id = ?
+           AND e.dim = ?
+           AND e.embed_hash = t.embed_hash
+           AND {}",
+        scope.where_clause
+    );
+
+    let mut bound = Vec::with_capacity(2 + scope.params.len());
+    bound.push(SqlValue::Text(model_id.to_string()));
+    bound.push(SqlValue::Integer(expected_dim as i64));
+    bound.extend(scope.params);
+
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut rows = stmt.query(params_from_iter(bound))?;
+    let mut heap: BinaryHeap<HeapEntry> = BinaryHeap::with_capacity(top_k + 1);
+    let mut scanned = 0usize;
+
+    while let Some(row) = rows.next()? {
+        if (scanned & 0xFF) == 0 && scoped.is_cancelled() {
+            return Err(AppError::new(
+                ErrorCode::Cancelled,
+                "Search request cancelled",
+            ));
+        }
+        scanned += 1;
+
+        let topic_pk: i64 = row.get(0)?;
+        let blob = row.get_ref(2)?.as_blob().unwrap_or(&[]);
+        if let Some(score) = dot_product_le_bytes(query_vec, blob) {
+            push_top_k(&mut heap, top_k, score, topic_pk);
+        }
+    }
+
+    finalize_vector_winners(conn, heap, &scoped.cancel)
 }
 
+/// Chunked exact inner-product scan over `embeddings` using PK index order (`e.topic_pk > ?`)
+/// and zero-copy blob scoring.
 pub fn search_vectors_top_k_chunked(
     conn: &Connection,
     model_id: &str,
@@ -354,25 +411,27 @@ pub fn search_vectors_top_k_chunked(
         return Ok(Vec::new());
     }
     let chunk_limit = chunk_size.max(1);
-    let expected_dim = query_vec.len();
+    let expected_dim = query_vec.len() as i32;
     let scope = build_scope_sql(scoped.path_filters, scoped.file_id);
 
+    // Order by `e.topic_pk` with `+e.model_id` predicate avoids temp-B-tree sort on `idx_embeddings_model`.
     let chunk_sql = format!(
-        "SELECT t.id, e.dim, e.vec
+        "SELECT e.topic_pk, e.dim, e.vec
          FROM embeddings e
          JOIN topics t ON t.id = e.topic_pk
          JOIN files f ON f.id = t.file_id
          JOIN directories d ON d.id = f.dir_id
-         WHERE e.model_id = ?
+         WHERE e.topic_pk > ?
+           AND +e.model_id = ?
+           AND e.dim = ?
            AND e.embed_hash = t.embed_hash
            AND {}
-           AND t.id > ?
-         ORDER BY t.id ASC
+         ORDER BY e.topic_pk ASC
          LIMIT ?",
         scope.where_clause
     );
 
-    let mut stmt = conn.prepare(&chunk_sql)?;
+    let mut stmt = conn.prepare_cached(&chunk_sql)?;
     let mut heap: BinaryHeap<HeapEntry> = BinaryHeap::with_capacity(top_k + 1);
     let mut last_pk: i64 = 0;
 
@@ -384,49 +443,24 @@ pub fn search_vectors_top_k_chunked(
             ));
         }
 
-        let mut bound = Vec::with_capacity(3 + scope.params.len());
-        bound.push(SqlValue::Text(model_id.to_string()));
-        bound.extend(scope.params.iter().cloned());
+        let mut bound = Vec::with_capacity(4 + scope.params.len());
         bound.push(SqlValue::Integer(last_pk));
+        bound.push(SqlValue::Text(model_id.to_string()));
+        bound.push(SqlValue::Integer(expected_dim as i64));
+        bound.extend(scope.params.iter().cloned());
         bound.push(SqlValue::Integer(chunk_limit as i64));
 
         let mut rows_in_chunk = 0usize;
-        let rows = stmt.query_map(params_from_iter(bound), |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i32>(1)?,
-                r.get::<_, Vec<u8>>(2)?,
-            ))
-        })?;
+        let mut rows = stmt.query(params_from_iter(bound))?;
 
-        for row in rows {
-            let (topic_pk, dim, blob) = row?;
+        while let Some(row) = rows.next()? {
+            let topic_pk: i64 = row.get(0)?;
             last_pk = topic_pk;
             rows_in_chunk += 1;
 
-            if dim as usize != expected_dim {
-                continue;
-            }
-            let Ok(vec) = decode_f32_le(&blob) else {
-                continue;
-            };
-            if vec.len() != expected_dim {
-                continue;
-            }
-            let score = dot_product(query_vec, &vec);
-            if !score.is_finite() {
-                continue;
-            }
-
-            let entry = HeapEntry { score, topic_pk };
-            if heap.len() < top_k {
-                heap.push(entry);
-            } else if let Some(&worst) = heap.peek() {
-                // Keep entry if strictly better than current worst in min-heap.
-                if entry < worst {
-                    heap.pop();
-                    heap.push(entry);
-                }
+            let blob = row.get_ref(2)?.as_blob().unwrap_or(&[]);
+            if let Some(score) = dot_product_le_bytes(query_vec, blob) {
+                push_top_k(&mut heap, top_k, score, topic_pk);
             }
         }
 
@@ -435,18 +469,24 @@ pub fn search_vectors_top_k_chunked(
         }
     }
 
+    finalize_vector_winners(conn, heap, &scoped.cancel)
+}
+
+fn finalize_vector_winners(
+    conn: &Connection,
+    heap: BinaryHeap<HeapEntry>,
+    cancel: &CancelToken,
+) -> Result<Vec<RankedNode>, AppError> {
     if heap.is_empty() {
         return Ok(Vec::new());
     }
-
     let mut winners: Vec<HeapEntry> = heap.into_vec();
     winners.sort_by(|a, b| {
         b.score
             .total_cmp(&a.score)
             .then_with(|| a.topic_pk.cmp(&b.topic_pk))
     });
-
-    hydrate_ranked_nodes(conn, &winners, &scoped.cancel)
+    hydrate_ranked_nodes(conn, &winners, cancel)
 }
 
 fn hydrate_ranked_nodes(
@@ -454,7 +494,6 @@ fn hydrate_ranked_nodes(
     winners: &[HeapEntry],
     cancel: &CancelToken,
 ) -> Result<Vec<RankedNode>, AppError> {
-    use std::collections::HashMap;
     if winners.is_empty() {
         return Ok(Vec::new());
     }
@@ -476,7 +515,7 @@ fn hydrate_ranked_nodes(
          JOIN files f ON f.id = t.file_id
          WHERE t.id IN ({placeholders})"
     );
-    let mut stmt = conn.prepare(&sql)?;
+    let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt.query_map(
         params_from_iter(winners.iter().map(|w| SqlValue::Integer(w.topic_pk))),
         |r| {
@@ -522,13 +561,6 @@ fn hydrate_ranked_nodes(
             depth,
         )) = by_pk.remove(&w.topic_pk)
         {
-            let snippet = build_snippet(&notes_plain);
-            let labels: Vec<String> = serde_json::from_str(&labels_json).unwrap_or_default();
-            let breadcrumb_vec: Vec<String> = if breadcrumb.is_empty() {
-                Vec::new()
-            } else {
-                breadcrumb.split('\x1F').map(str::to_string).collect()
-            };
             out.push(RankedNode {
                 topic_pk: w.topic_pk,
                 file_id,
@@ -539,10 +571,10 @@ fn hydrate_ranked_nodes(
                 topic_id,
                 title,
                 title_ranges: Vec::new(),
-                snippet,
-                labels,
+                snippet: build_snippet(&notes_plain),
+                labels: parse_labels_json(&labels_json),
                 sheet_title,
-                breadcrumb: breadcrumb_vec,
+                breadcrumb: split_breadcrumb(&breadcrumb),
                 depth: depth.max(0) as u32,
                 matched_by: vec![MatchBy::Semantic],
                 score: w.score,
@@ -551,17 +583,4 @@ fn hydrate_ranked_nodes(
         }
     }
     Ok(out)
-}
-
-fn build_snippet(notes_plain: &str) -> String {
-    if notes_plain.is_empty() {
-        return String::new();
-    }
-    let mut chars = notes_plain.chars();
-    let truncated: String = chars.by_ref().take(SNIPPET_MAX_CHARS).collect();
-    if chars.next().is_some() {
-        format!("{truncated}...")
-    } else {
-        truncated
-    }
 }

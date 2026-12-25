@@ -9,7 +9,8 @@ use crate::search::lexical::encode::build_topic_lex_and_fts;
 use crate::storage::embeddings::upsert_embedding_if_fresh;
 use crate::storage::exclusions::is_segment_match;
 use crate::storage::files::{upsert_file, FileRecord, UpsertFileInput};
-use crate::storage::fts::sync_lex_and_fts_tx;
+use crate::storage::fts::{sync_lex_and_fts_new_tx, sync_lex_and_fts_tx};
+use crate::storage::lex::TopicLexRecord;
 use crate::storage::topics::{
     delete_topics_tx, insert_topic, list_topics_by_file, update_topic_content,
     update_topic_structure, NewTopic, TopicRecord, TopicStructureUpdate,
@@ -44,6 +45,22 @@ pub struct DiffOutcome {
     pub structure_only_topic_ids: Vec<String>,
 }
 
+/// Optional off-lock precomputed lex + FTS5 payloads for a file's flattened topics.
+pub struct PrecomputedTopicLex {
+    pub lex: TopicLexRecord,
+    pub fts_terms: String,
+}
+
+pub fn precompute_topics_lex(topics: &[FlattenedTopic]) -> Vec<PrecomputedTopicLex> {
+    topics
+        .iter()
+        .map(|t| {
+            let (lex, fts_terms) = build_topic_lex_and_fts(0, &t.title, &t.notes_plain, &t.labels);
+            PrecomputedTopicLex { lex, fts_terms }
+        })
+        .collect()
+}
+
 pub fn topic_kind_to_str(kind: TopicKind) -> &'static str {
     match kind {
         TopicKind::Root => "root",
@@ -65,7 +82,7 @@ fn is_file_excluded_by_rules(
     dir_id: Id,
     rel_key: &str,
 ) -> Result<bool, AppError> {
-    let mut stmt = conn.prepare("SELECT kind, rel_key FROM exclusions WHERE dir_id = ?1")?;
+    let mut stmt = conn.prepare_cached("SELECT kind, rel_key FROM exclusions WHERE dir_id = ?1")?;
     let rows = stmt.query_map(params![dir_id], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
     })?;
@@ -82,15 +99,7 @@ fn is_file_excluded_by_rules(
     Ok(false)
 }
 
-/// Applies a single-file incremental node diff inside one SQLite transaction:
-/// - Upserts `files` (incrementing `rev` on update)
-/// - Deletes missing topics (`topics` + `topics_fts`, cascading `topic_lex` & `embeddings`)
-/// - Inserts new topics (`topics` + `topic_lex` + `topics_fts`)
-/// - Updates existing topics:
-///   - `lex_hash` changed -> rewrites `topic_lex` + `topics_fts`
-///   - `embed_hash` changed -> updates `topics.embed_hash` (naturally pending)
-///   - `parent_topic_id` changed -> marks subtree reparented & invalidates old embeddings
-///   - structure-only changed -> updates `topics` structure fields with zero lex/FTS/embed work
+/// Applies a single-file incremental node diff inside one SQLite transaction.
 pub fn apply_file_diff(
     storage: &Storage,
     meta: &FileMetaInput,
@@ -105,19 +114,27 @@ pub fn apply_file_diff_tx(
     topics: &[FlattenedTopic],
 ) -> Result<DiffOutcome, AppError> {
     let tx = conn.transaction()?;
+    let outcome = apply_file_diff_in_tx(&tx, meta, topics, None)?;
+    tx.commit()?;
+    Ok(outcome)
+}
 
+/// Applies a file diff within an existing caller-managed transaction (enables multi-file batch commits).
+pub fn apply_file_diff_in_tx(
+    tx: &Connection,
+    meta: &FileMetaInput,
+    topics: &[FlattenedTopic],
+    precomputed: Option<&[PrecomputedTopicLex]>,
+) -> Result<DiffOutcome, AppError> {
     let existing_file_id: Option<i64> = tx
-        .query_row(
-            "SELECT id FROM files WHERE dir_id = ?1 AND rel_key = ?2",
-            params![meta.dir_id, meta.rel_key],
-            |r| r.get(0),
-        )
+        .prepare_cached("SELECT id FROM files WHERE dir_id = ?1 AND rel_key = ?2")?
+        .query_row(params![meta.dir_id, meta.rel_key], |r| r.get(0))
         .ok();
     let is_new_file = existing_file_id.is_none();
 
-    let excluded = is_file_excluded_by_rules(&tx, meta.dir_id, &meta.rel_key)?;
+    let excluded = is_file_excluded_by_rules(tx, meta.dir_id, &meta.rel_key)?;
     let file = upsert_file(
-        &tx,
+        tx,
         &UpsertFileInput {
             dir_id: meta.dir_id,
             rel_path: meta.rel_path.clone(),
@@ -138,39 +155,45 @@ pub fn apply_file_diff_tx(
         },
     )?;
 
-    let old_list = list_topics_by_file(&tx, file.id)?;
-    let old_by_id: HashMap<String, TopicRecord> = old_list
-        .into_iter()
-        .map(|t| (t.topic_id.clone(), t))
-        .collect();
+    let old_by_id: HashMap<String, TopicRecord> = if is_new_file {
+        HashMap::new()
+    } else {
+        list_topics_by_file(tx, file.id)?
+            .into_iter()
+            .map(|t| (t.topic_id.clone(), t))
+            .collect()
+    };
 
-    let new_ids: HashSet<&str> = topics.iter().map(|t| t.topic_id.as_str()).collect();
-
-    let mut deleted_pks = Vec::new();
     let mut deleted_topic_ids = Vec::new();
-    for (tid, old) in &old_by_id {
-        if !new_ids.contains(tid.as_str()) {
-            deleted_pks.push(old.id);
-            deleted_topic_ids.push(tid.clone());
+    if !old_by_id.is_empty() {
+        let new_ids: HashSet<&str> = topics.iter().map(|t| t.topic_id.as_str()).collect();
+        let mut deleted_pks = Vec::new();
+        for (tid, old) in &old_by_id {
+            if !new_ids.contains(tid.as_str()) {
+                deleted_pks.push(old.id);
+                deleted_topic_ids.push(tid.clone());
+            }
         }
-    }
-    if !deleted_pks.is_empty() {
-        delete_topics_tx(&tx, &deleted_pks)?;
+        if !deleted_pks.is_empty() {
+            delete_topics_tx(tx, &deleted_pks)?;
+        }
     }
 
     // Track subtrees whose `parent_topic_id` changed so same-named parent moves
     // cannot reuse stale cached vectors from the previous parent.
     let mut reparented_set: HashSet<&str> = HashSet::new();
-    for new in topics {
-        let parent_reparented = new
-            .parent_topic_id
-            .as_deref()
-            .is_some_and(|pid| reparented_set.contains(pid));
-        let self_reparented = old_by_id
-            .get(&new.topic_id)
-            .is_some_and(|old| old.parent_topic_id != new.parent_topic_id);
-        if parent_reparented || self_reparented {
-            reparented_set.insert(new.topic_id.as_str());
+    if !old_by_id.is_empty() {
+        for new in topics {
+            let parent_reparented = new
+                .parent_topic_id
+                .as_deref()
+                .is_some_and(|pid| reparented_set.contains(pid));
+            let self_reparented = old_by_id
+                .get(&new.topic_id)
+                .is_some_and(|old| old.parent_topic_id != new.parent_topic_id);
+            if parent_reparented || self_reparented {
+                reparented_set.insert(new.topic_id.as_str());
+            }
         }
     }
 
@@ -179,9 +202,14 @@ pub fn apply_file_diff_tx(
     let mut embed_changed_topic_ids = Vec::new();
     let mut reparented_topic_ids = Vec::new();
     let mut structure_only_topic_ids = Vec::new();
+    let mut del_emb_stmt = tx.prepare_cached("DELETE FROM embeddings WHERE topic_pk = ?1")?;
 
-    for new in topics {
-        let labels_json = serde_json::to_string(&new.labels)?;
+    for (idx, new) in topics.iter().enumerate() {
+        let labels_json = if new.labels.is_empty() {
+            "[]".to_string()
+        } else {
+            serde_json::to_string(&new.labels)?
+        };
         let kind_str = topic_kind_to_str(new.kind);
         let new_topic = NewTopic {
             file_id: file.id,
@@ -203,10 +231,16 @@ pub fn apply_file_diff_tx(
 
         match old_by_id.get(&new.topic_id) {
             None => {
-                let pk = insert_topic(&tx, &new_topic)?;
-                let (lex_rec, fts_terms) =
-                    build_topic_lex_and_fts(pk, &new.title, &new.notes_plain, &new.labels);
-                sync_lex_and_fts_tx(&tx, &lex_rec, &fts_terms)?;
+                let pk = insert_topic(tx, &new_topic)?;
+                if let Some(pre) = precomputed.and_then(|slice| slice.get(idx)) {
+                    let mut lex_rec = pre.lex.clone();
+                    lex_rec.topic_pk = pk;
+                    sync_lex_and_fts_new_tx(tx, &lex_rec, &pre.fts_terms)?;
+                } else {
+                    let (lex_rec, fts_terms) =
+                        build_topic_lex_and_fts(pk, &new.title, &new.notes_plain, &new.labels);
+                    sync_lex_and_fts_new_tx(tx, &lex_rec, &fts_terms)?;
+                }
                 inserted_topic_ids.push(new.topic_id.clone());
                 lex_rewritten_topic_ids.push(new.topic_id.clone());
                 embed_changed_topic_ids.push(new.topic_id.clone());
@@ -225,15 +259,21 @@ pub fn apply_file_diff_tx(
                     || old.breadcrumb != new.breadcrumb;
 
                 if lex_changed || embed_changed {
-                    update_topic_content(&tx, old.id, &new_topic)?;
+                    update_topic_content(tx, old.id, &new_topic)?;
                     if lex_changed {
-                        let (lex_rec, fts_terms) = build_topic_lex_and_fts(
-                            old.id,
-                            &new.title,
-                            &new.notes_plain,
-                            &new.labels,
-                        );
-                        sync_lex_and_fts_tx(&tx, &lex_rec, &fts_terms)?;
+                        if let Some(pre) = precomputed.and_then(|slice| slice.get(idx)) {
+                            let mut lex_rec = pre.lex.clone();
+                            lex_rec.topic_pk = old.id;
+                            sync_lex_and_fts_tx(tx, &lex_rec, &pre.fts_terms)?;
+                        } else {
+                            let (lex_rec, fts_terms) = build_topic_lex_and_fts(
+                                old.id,
+                                &new.title,
+                                &new.notes_plain,
+                                &new.labels,
+                            );
+                            sync_lex_and_fts_tx(tx, &lex_rec, &fts_terms)?;
+                        }
                         lex_rewritten_topic_ids.push(new.topic_id.clone());
                     }
                     if embed_changed {
@@ -241,7 +281,7 @@ pub fn apply_file_diff_tx(
                     }
                 } else if structure_changed {
                     update_topic_structure(
-                        &tx,
+                        tx,
                         &TopicStructureUpdate {
                             topic_pk: old.id,
                             parent_topic_id: new.parent_topic_id.as_deref(),
@@ -257,17 +297,12 @@ pub fn apply_file_diff_tx(
                 }
 
                 if is_reparented {
-                    tx.execute(
-                        "DELETE FROM embeddings WHERE topic_pk = ?1",
-                        params![old.id],
-                    )?;
+                    del_emb_stmt.execute(params![old.id])?;
                     reparented_topic_ids.push(new.topic_id.clone());
                 }
             }
         }
     }
-
-    tx.commit()?;
 
     Ok(DiffOutcome {
         file,
@@ -282,8 +317,6 @@ pub fn apply_file_diff_tx(
 }
 
 /// Reserved write-back verification hook for Wave 3 vector worker (`design.md §2.3`).
-/// Rejects stale/late embeddings whose `embed_hash` no longer matches `topics.embed_hash`
-/// or whose parent file was excluded.
 pub fn commit_embedding_if_fresh(
     storage: &Storage,
     topic_pk: i64,

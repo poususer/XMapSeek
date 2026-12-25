@@ -38,9 +38,7 @@ pub fn update_settings(
     settings: Settings,
 ) -> Result<Settings, AppError> {
     let updated = update_settings_impl(&state.storage, &state.hotkey, settings)?;
-    if state.storage.backup_path().is_none() {
-        state.refresh_config_backup()?;
-    }
+    state.ensure_backup_synced()?;
     Ok(updated)
 }
 

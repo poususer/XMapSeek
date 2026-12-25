@@ -63,9 +63,7 @@ pub async fn configure_semantic(
     let status = tokio::task::spawn_blocking(move || configure_semantic_impl(&semantic, config))
         .await
         .map_err(|_| AppError::internal("Semantic configuration task panicked"))??;
-    if state.storage.backup_path().is_none() {
-        state.refresh_config_backup()?;
-    }
+    state.ensure_backup_synced()?;
     Ok(status)
 }
 

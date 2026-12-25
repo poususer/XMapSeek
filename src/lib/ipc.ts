@@ -1,5 +1,5 @@
+import { invoke } from '@tauri-apps/api/core';
 import { shouldUseRealIpc } from './events';
-import { mockIpc } from './ipc.mock';
 import {
   IPC_VERSION,
   type AppError,
@@ -8,7 +8,6 @@ import {
   type CopyBranchResult,
   type Directory,
   type Exclusion,
-  type ExclusionKind,
   type Id,
   type IndexingStatus,
   type IpcClient,
@@ -26,14 +25,10 @@ import {
 } from './types';
 
 export function isAppError(err: unknown): err is AppError {
-  if (typeof err !== 'object' || err === null) {
-    return false;
-  }
-  const candidate = err as Record<string, unknown>;
+  if (typeof err !== 'object' || err === null) return false;
+  const c = err as Record<string, unknown>;
   return (
-    typeof candidate.code === 'string' &&
-    typeof candidate.message === 'string' &&
-    typeof candidate.retryable === 'boolean'
+    typeof c.code === 'string' && typeof c.message === 'string' && typeof c.retryable === 'boolean'
   );
 }
 
@@ -47,29 +42,22 @@ export function createAppError(
 }
 
 function normalizeIpcError(err: unknown): AppError {
-  if (isAppError(err)) {
-    return err;
-  }
+  if (isAppError(err)) return err;
   if (typeof err === 'string') {
     try {
       const parsed: unknown = JSON.parse(err);
-      if (isAppError(parsed)) {
-        return parsed;
-      }
+      if (isAppError(parsed)) return parsed;
     } catch {
       return createAppError('INTERNAL', err);
     }
     return createAppError('INTERNAL', err);
   }
-  if (err instanceof Error) {
-    return createAppError('INTERNAL', err.message);
-  }
+  if (err instanceof Error) return createAppError('INTERNAL', err.message);
   return createAppError('INTERNAL', 'Unknown IPC error');
 }
 
 async function callInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   try {
-    const { invoke } = await import('@tauri-apps/api/core');
     return await invoke<T>(cmd, args);
   } catch (err) {
     throw normalizeIpcError(err);
@@ -123,38 +111,24 @@ export const realIpc: IpcClient = {
     callInvoke<SemanticConnectionTestResult>('test_semantic_connection'),
 };
 
-export function getIpcClient(): IpcClient {
-  return shouldUseRealIpc() ? realIpc : mockIpc;
+// 仅在浏览器预览/非 Tauri 环境按需加载 mock，避免将其打入桌面端首屏主包
+let mockClientPromise: Promise<IpcClient> | null = null;
+function loadMockIpc(): Promise<IpcClient> {
+  if (!mockClientPromise) {
+    mockClientPromise = import('./ipc.mock').then((m) => m.mockIpc);
+  }
+  return mockClientPromise;
 }
 
-export const ipc: IpcClient = {
-  getAppInfo: () => getIpcClient().getAppInfo(),
-  getSettings: () => getIpcClient().getSettings(),
-  updateSettings: (settings) => getIpcClient().updateSettings(settings),
-  listDirectories: () => getIpcClient().listDirectories(),
-  addDirectory: (path, alias) => getIpcClient().addDirectory(path, alias),
-  removeDirectory: (dirId) => getIpcClient().removeDirectory(dirId),
-  toggleDirectory: (dirId, enabled) => getIpcClient().toggleDirectory(dirId, enabled),
-  rescanDirectory: (dirId) => getIpcClient().rescanDirectory(dirId),
-  listDirectoryCapsules: (dirId) => getIpcClient().listDirectoryCapsules(dirId),
-  listExclusions: (dirId) => getIpcClient().listExclusions(dirId),
-  addExclusion: (dirId, kind: ExclusionKind, relPath) =>
-    getIpcClient().addExclusion(dirId, kind, relPath),
-  removeExclusion: (exclusionId) => getIpcClient().removeExclusion(exclusionId),
-  search: (req) => getIpcClient().search(req),
-  getLocalTree: (fileId, topicId, siblingLimit) =>
-    getIpcClient().getLocalTree(fileId, topicId, siblingLimit),
-  getOutline: (fileId) => getIpcClient().getOutline(fileId),
-  copyBranchMarkdown: (fileId, topicId) => getIpcClient().copyBranchMarkdown(fileId, topicId),
-  openFileAndLocate: (fileId, topicId, locate) =>
-    getIpcClient().openFileAndLocate(fileId, topicId, locate),
-  revealInFileManager: (fileId) => getIpcClient().revealInFileManager(fileId),
-  getIndexingStatus: () => getIpcClient().getIndexingStatus(),
-  getSemanticStatus: () => getIpcClient().getSemanticStatus(),
-  configureSemantic: (config) => getIpcClient().configureSemantic(config),
-  setApiKey: (secret) => getIpcClient().setApiKey(secret),
-  clearApiKey: () => getIpcClient().clearApiKey(),
-  downloadModel: (tier, source) => getIpcClient().downloadModel(tier, source),
-  cancelModelDownload: () => getIpcClient().cancelModelDownload(),
-  testSemanticConnection: () => getIpcClient().testSemanticConnection(),
-};
+export const ipc: IpcClient = new Proxy({} as IpcClient, {
+  get(_target, prop: keyof IpcClient) {
+    return (...args: unknown[]) => {
+      if (shouldUseRealIpc()) {
+        return (realIpc[prop] as (...a: unknown[]) => Promise<unknown>)(...args);
+      }
+      return loadMockIpc().then((client) =>
+        (client[prop] as (...a: unknown[]) => Promise<unknown>)(...args),
+      );
+    };
+  },
+});
